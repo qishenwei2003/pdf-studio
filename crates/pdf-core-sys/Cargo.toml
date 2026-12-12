@@ -1,0 +1,10 @@
+[package]
+name = "pdf-core-sys"
+version = "0.1.0"
+edition = "2021"
+description = "bindgen 自动生成的 pdf-engine C ABI 底层绑定"
+
+[dependencies]
+
+[build-dependencies]
+bindgen = "0.69"

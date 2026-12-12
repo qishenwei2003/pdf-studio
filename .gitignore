@@ -1,0 +1,56 @@
+# 依赖与构建产物
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+crates/*/target/
+native/pdf-engine/build/
+native/pdf-engine/build-*/
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+
+# 第三方预编译二进制（获取方式见 docs/DEPENDENCIES.md）
+third_party/
+
+# 发布产物与签名材料
+dist-release/
+*.apk
+*.aab
+*.exe
+*.msi
+*.idsig
+*.keystore
+*.jks
+*.pfx
+*.p12
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# 本地测试 / 自动化产物
+.playwright-cli/
+before-upload.yaml
+*.log
+
+# 环境与密钥
+.env
+.env.*
+*.pem
+*.key
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 本地截图（未在 README 引用）
+apps/desktop/phase1-shot.png
+apps/phase1-verification.png

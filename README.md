@@ -3,12 +3,22 @@
 **工业级跨平台 PDF 编辑器 · Windows / Android**
 
 ![version](https://img.shields.io/badge/version-0.1.0-blue)
+[![release](https://img.shields.io/github/v/release/qishenwei2003/pdf-studio)](https://github.com/qishenwei2003/pdf-studio/releases/latest)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-6f42c1)
 ![stack](https://img.shields.io/badge/stack-React%2018%20%2B%20Tauri%202%20%2B%20Rust%20%2B%20C%2B%2B-0aa)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 > 当前版本 **0.1.0**：Windows 安装包与 Android arm64 APK 均已打包并实测；
 > 原生引擎（PDFium + QPDF）支持 **~13 ms 增量保存**，且保留原文件数字签名。
+
+## 下载
+
+| 平台 | 文件 | 大小 |
+| --- | --- | --- |
+| Windows x64 | [PDF-Studio-0.1.0-win-x64-setup.exe](https://github.com/qishenwei2003/pdf-studio/releases/download/v0.1.0/PDF-Studio-0.1.0-win-x64-setup.exe) | 22.4 MB |
+| Android arm64 | [PDF-Studio-0.1.0-android-arm64.apk](https://github.com/qishenwei2003/pdf-studio/releases/download/v0.1.0/PDF-Studio-0.1.0-android-arm64.apk) | 69.8 MB |
+
+更多版本见 [Releases](https://github.com/qishenwei2003/pdf-studio/releases)。
 
 ## 功能
 

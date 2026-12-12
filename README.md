@@ -165,6 +165,7 @@ pdf-studio/
 
 ## 文档
 
+- [更新日志](CHANGELOG.md)：版本变更记录（0.1.0 起）
 - [实施报告](docs/IMPLEMENTATION-REPORT.md)：工具链、Phase 1/2、原生引擎、验证数据与已知问题
 - [依赖获取](docs/DEPENDENCIES.md)：PDFium / QPDF 预编译包与工具链版本
 - [第三方许可](THIRD_PARTY_NOTICES.md)

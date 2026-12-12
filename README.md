@@ -1,56 +1,89 @@
 # PDF Studio
 
-工业级跨平台 PDF 编辑器 —— 按 `industrial_pdf_editor_plan.md` 方案实施。
+**工业级跨平台 PDF 编辑器 · Windows / Android**
 
-完整实施记录（工具链 / Phase 1 / Phase 2 / 原生引擎增量保存 / 已知限制）见
-[`docs/IMPLEMENTATION-REPORT.md`](docs/IMPLEMENTATION-REPORT.md)。
+![version](https://img.shields.io/badge/version-0.1.0-blue)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-6f42c1)
+![stack](https://img.shields.io/badge/stack-React%2018%20%2B%20Tauri%202%20%2B%20Rust%20%2B%20C%2B%2B-0aa)
+![license](https://img.shields.io/badge/license-MIT-green)
 
-## 当前状态：Phase 1 完成 · Phase 2 页面管理与批注系统（进行中）
+> 当前版本 **0.1.0**：Windows 安装包与 Android arm64 APK 均已打包并实测；
+> 原生引擎（PDFium + QPDF）支持 **~13 ms 增量保存**，且保留原文件数字签名。
 
-采用 **Web 原型先行** 策略：UI 层（React 18 + TS + Vite）严格按方案长期保留，
-渲染后端先用 PDF.js 跑通，未来替换为 C++ pdf-engine (PDFium + QPDF) 时 UI 零改动。
+## 功能
 
-### 已实现
+### 阅读
 
-| 能力 | 状态 | 对应方案章节 |
-| :--- | :--- | :--- |
-| 多标签文档会话 | ✅ | Phase 1 |
-| 瓦片渲染（>150% 切 512px 瓦片） | ✅ | 3.1 |
-| 虚拟滚动视口（仅挂载可见页） | ✅ | 3.1 |
-| 512MB LRU 瓦片缓存 | ✅ | 3.1 |
-| 渲染优先级队列 + 取消令牌 | ✅ | 3.1 |
-| 目录大纲树 | ✅ | Phase 1 |
-| 全文搜索 + 命中定位 | ✅ | Phase 1 |
-| 坐标系映射工具（含 /Rotate 预留） | ✅ | 3.3 |
-| 稳定 C ABI 接口 `pdf_engine.h` | ✅ | 2 / 3.2 |
-| bindgen FFI 骨架 | ✅ | 2 |
-| C++ 引擎 stub | ✅ | 2 |
-| Tauri 2.0 宿主 + IPC（原生对话框/文件读取） | ✅ | Phase 1 |
-| `pdf://` 自定义协议骨架 | ✅ | 3.1 |
-| Windows NSIS 安装包 | ✅ | Phase 1 |
-| 标准 PDF 批注写入（高亮/下划线/画笔/矩形/便签） | ✅ | 3.3 / Phase 2 |
-| Undo/Redo 命令栈 + WAL 日志 | ✅ | 3.2 |
-| 页面旋转 / 删除 | ✅ | Phase 2 |
-| PDF sidecar（pikepdf/QPDF 写入后端） | ✅ | Phase 2 |
+| 能力 | 说明 |
+| --- | --- |
+| 多标签文档会话 | 每个文档独立维护滚动位置、缩放与页码 |
+| 瓦片渲染 | 缩放 >150% 时按 512px 切瓦片，只请求视口内瓦片 |
+| 虚拟滚动 | 仅挂载可见页 ±2 屏，500 页文档也不会创建 500 个 canvas |
+| 512 MB LRU 瓦片缓存 | 按字节计量淘汰 |
+| 渲染优先级队列 | 可见页优先，离屏任务可取消 |
+| 大纲 / 全文搜索 | 目录跳转、命中高亮与定位 |
+| 坐标系映射 | CSS px ↔ PDF pt ↔ 设备像素，预留 `/Rotate` |
 
-### 尚未实现（按方案路线图）
+### 批注与页面
 
-- macOS 打包流水线（需 macOS 环境）
-- `pdf://` 协议的实际瓦片传输（待 NativeBackend 接入后启用）
-- Phase 2 剩余：页面重排/合并 UI、水印、增量保存（pikepdf 10 已移除该 API，待 C++ 引擎实现）、WAL 崩溃恢复 UI
-- Phase 3：PaddleOCR Sidecar、AcroForm、PKCS#7 签名、AES-256
-- Phase 4：Content Stream IR、字体子集、行内文字编辑
+- 6 种批注工具：高亮、下划线、画笔、矩形、便签、选择——写入**标准 PDF Annotation**
+  （`/Highlight`、`/Underline`、`/Ink`、`/Square`、`/Text`），在 Acrobat / Chrome / Preview 中一致显示
+- Undo / Redo 命令栈 + localStorage WAL（上限 1000 条）
+- 页面旋转 90°、删除页
+- 合并多个 PDF、拆分
 
-## 运行
+### 编辑与专业工具
+
+| 工具 | 能力 |
+| --- | --- |
+| 内容编辑 | 提取可编辑文本块、替换文本内容 |
+| 表单 | 读取 / 填写 AcroForm 字段 |
+| 水印 | 全页面斜向文字水印 |
+| 注释 / 签名图章 | 添加批注、签名图章 |
+| OCR | 本地 PaddleOCR（检测 + 识别，ONNX Runtime） |
+| 格式互转 | PDF → DOCX / XLSX / PPTX（pdf2docx / pdfplumber / python-pptx）；Office → PDF（LibreOffice） |
+| 加密 | 用户/所有者密码加密保存 |
+
+### 原生引擎
+
+- **增量保存**：`FPDF_SaveAsCopy(..., FPDF_INCREMENTAL)`，保留原文件字节前缀与数字签名，
+  实测 20 页文档 13.01 ms（要求 < 50 ms）
+- 批注由引擎直接写入 PDF Annotation 对象
+- Rust 侧通过 `bindgen` 生成的稳定 C ABI 调用（`crates/pdf-core-sys`）
+- MCP server（`tools/pdf-mcp-server.mjs`）把引擎 CLI 暴露给 Agent 工具链
+
+### 桌面与打包
+
+- Tauri 2 宿主：原生文件对话框、增量保存 Command、`pdf://` 协议骨架
+- Windows：NSIS 安装包 + 免安装 exe
+- Android：arm64 APK（已签名）
+- 启动时自动拉起 Python sidecar（`127.0.0.1:8765`）
+
+## 技术架构
+
+```txt
+UI (React 18 + TS + Vite)
+  ├─ PdfBackend 接口（可替换渲染后端）
+  │    ├─ PdfJsBackend   ← 当前：浏览器 / 桌面通用
+  │    └─ NativeBackend  ← 原生瓦片渲染（预留）
+  ├─ AnnotationLayer / CommandStack(+WAL)
+  └─ bridge/pdfEditor.ts
+       ├─ Tauri Command（原生增量保存，保留签名）
+       └─ PDF sidecar HTTP :8765（pikepdf 全量写入，降级路径）
+```
+
+C++ 引擎（`native/pdf-engine`）基于 **PDFium**（渲染 / 增量写入）与 **QPDF**（结构编辑 / 校验），
+通过 `pdf_engine.h` 暴露稳定 C ABI；Rust 侧用 bindgen 生成绑定。
+
+## 快速开始
 
 ```bash
 cd apps/desktop
 npm install
-npm run dev        # http://127.0.0.1:5173
+npm run dev          # http://127.0.0.1:5173
 ```
 
-打开后点击「打开 PDF」选择文件，或直接用 `public/sample.pdf` 测试
-（20 页、带文本和 5 个书签）。
+打开后点「打开 PDF」，或用自带的 `public/sample.pdf`（20 页、带书签）测试。
 
 生成测试 PDF：
 
@@ -58,125 +91,85 @@ npm run dev        # http://127.0.0.1:5173
 python tools/gen_sample_pdf.py apps/desktop/public/sample.pdf
 ```
 
-## 打包桌面应用（Windows）
+## 构建与打包
+
+### Windows
 
 ```bash
 cd apps/desktop
-# PATH 需包含 ~/.cargo/bin（tauri CLI 会调用 cargo）
-PATH="$HOME/.cargo/bin:$PATH" tauri build
+PATH="$HOME/.cargo/bin:$PATH" npm run tauri build
 ```
 
-产物（均已实测）：
+产物：
 
-| 产物 | 路径 | 大小 |
-| :--- | :--- | :--- |
-| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/PDF Studio_0.1.0_x64-setup.exe` | 2.45 MiB |
-| 免安装可执行文件 | `src-tauri/target/release/pdf-studio.exe` | 9.7 MiB |
+| 产物 | 路径 | 约 |
+| --- | --- | --- |
+| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/PDF Studio_0.1.0_x64-setup.exe` | 22 MB |
+| 免安装可执行文件 | `src-tauri/target/release/pdf-studio.exe` | 46 MB |
 
-打包程序已实际启动验证：窗口正常、进程稳定、无崩溃日志。
-
-Tauri 宿主结构：
-
-- `src-tauri/src/lib.rs` — 文档会话、`open_document`/`close_document`/`pick_pdf` Commands、`pdf://` 协议骨架
-- `src-tauri/src/main.rs` — 入口
-- `src-tauri/tauri.conf.json` — 窗口、CSP、NSIS 打包配置
-- `src-tauri/capabilities/default.json` — 权限集（dialog:allow-open、窗口控制）
-- `src/bridge/tauri.ts` — 前端环境检测；Tauri 下用原生对话框读文件，浏览器下用 `<input>`
-
-## Phase 2：写入后端与批注
-
-### 技术路线
-
-验收标准要求批注文件在 Acrobat/Chrome/Preview 显示一致——必须写标准 PDF Annotation 对象，
-前端 Canvas 涂鸦不满足。PDF.js 只读，因此引入写入后端：
-
-```
-UI (批注交互层 AnnotationLayer)
-  └─ 命令栈 (CommandStack + WAL)
-       └─ pdfEditor API (bridge/pdfEditor.ts)
-            └─ PDF sidecar HTTP :8765
-                 └─ pikepdf (QPDF 官方 Python 绑定)
-```
-
-**为什么用 pikepdf sidecar**：它就是 QPDF 的官方绑定，正是方案选的结构编辑引擎；
-支持标准批注字典、页面操作、全量保存。未来切 C++ 引擎时只需改 `pdfEditor.ts` 的 transport，
-UI 与命令栈零改动——与 Phase 1 换 PDF.js 同一套路。
-
-### 运行 sidecar
+### Android
 
 ```bash
-cd sidecars/pdf-worker
-python pdf_server.py --port 8765
+cd apps/desktop
+PATH="$HOME/.cargo/bin:$PATH" npm run tauri android build
 ```
 
-打包后的 Tauri 应用会在启动时自动拉起该服务（Rust `start_pdf_sidecar()`）。
-需要本机有 Python 3 + pikepdf（见工具链章节）。
+产物为 arm64 APK（release 签名），0.1.0 版本约 70 MB。
 
-### 已验证的链路
+### 原生引擎（可选）
 
-1. 浏览器画高亮 → sidecar 写入标准 `/Annot` 字典（`/Subtype /Highlight` + `/QuadPoints`）
-2. Undo → sidecar 删除批注；Redo → 重新写入（实测批注数 1→0→1）
-3. 保存 → `qpdf --check` 无语法错误；PDF.js `getAnnotations()` 读回 Highlight
-4. 页面旋转 90° / 删除页 → sidecar 状态正确
-
-### 已知限制
-
-- **增量保存未实现**：pikepdf 10.x 移除了 `incremental=True` API。方案要求的"<50ms 增量更新、
-  不破坏数字签名"需由 C++ 引擎的 `QPDFWriter` 实现（C ABI 已定义 `pdf_save_incremental`）。
-- 画笔（Ink）批注写入了 `/InkList`，但前端重载时只显示外接矩形，未渲染原始笔迹。
-- 便签内容为占位文本"便签"，未接输入框。
-
-## 架构：引擎可替换的关键
-
-唯一与渲染后端耦合的文件是 `apps/desktop/src/bridge/PdfJsBackend.ts`。
-它实现 `src/types/pdf.ts` 中的 `PdfBackend` 接口。
-
-```text
-UI (React)
-  └─ PdfBackend 接口
-       ├─ PdfJsBackend  ← 当前
-       └─ NativeBackend ← 未来：Rust FFI → pdf_engine.h → PDFium + QPDF
+```bash
+cmake -S native/pdf-engine -B native/pdf-engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build native/pdf-engine/build
 ```
 
-切换引擎时：
+依赖（PDFium / QPDF 预编译包）的获取方式见
+[`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md)，这些二进制不随仓库分发。
 
-1. 在 `apps/desktop/src-tauri/src/engine/` 实现 Safe Rust Wrappers
-2. 新增 `NativeBackend implements PdfBackend`，把调用走 Tauri Commands
-3. 在 `bridge/index.ts` 换一行导出即可
+> 构建产物（`dist-release/`、`target/`、`node_modules/`）均已加入 `.gitignore`，不入库。
 
-`native/pdf-engine/include/pdf_engine.h` 已定义稳定 C ABI，包含渲染、文本提取、
-大纲、搜索、增量保存、QPDF 优化等全部接口，绑定生成器在 `crates/pdf-core-sys/build.rs`。
+## 目录结构
 
-## 工具链（已全部补齐并验证）
+```txt
+pdf-studio/
+├── apps/desktop/                 React 前端 + Tauri 宿主
+│   ├── src/
+│   │   ├── bridge/               PdfJsBackend / pdfEditor / tauri / ocr
+│   │   ├── components/           Toolbar / TabBar / Sidebar / AnnotToolbar / ProToolsPanel / WatermarkModal
+│   │   ├── store/                documentStore / commandStack / annotationStore
+│   │   ├── viewer/               VirtualViewer / PageView / AnnotationLayer / TileScheduler
+│   │   └── types/                PdfBackend 接口
+│   └── src-tauri/                Rust 宿主（lib.rs / engine.rs / ocr.rs / tauri.conf.json）
+├── crates/pdf-core-sys/          bindgen 生成的 C ABI 绑定
+├── native/pdf-engine/            C++ 引擎（PDFium + QPDF）
+│   ├── include/pdf_engine.h      稳定 C ABI
+│   ├── src/pdf_engine.cpp        实现
+│   └── tests/                    增量保存 / CLI 测试
+├── sidecars/
+│   ├── pdf-worker/               pikepdf 写入后端（HTTP :8765）
+│   ├── ocr-worker/               OCR HTTP sidecar
+│   └── sign-worker/              PKCS#7 签名
+├── tools/                        工具链自检 / 测试 PDF 生成 / MCP server
+└── docs/                         实施报告 / 依赖说明
+```
 
-一键自检：`bash tools/check-toolchain.sh` → **22/22 通过**。
+## 文档
 
-| 阶段 | 工具 | 版本 / 位置 |
-| :--- | :--- | :--- |
-| Phase 1 UI | Node.js / npm | v22.23.4 / 10.9.9 |
-| Phase 1 宿主 | Rust (MSVC toolchain) | 1.100.1 · `x86_64-pc-windows-msvc` |
-| Phase 1 宿主 | Tauri CLI / WebView2 | 2.13.0 / 158.x |
-| 构建 | CMake / MSVC / Ninja | 4.5.1 / 19.44 (VS 2022) / 1.13.2 |
-| 引擎绑定 | libclang (bindgen) | 18.1.1 |
-| 核心引擎 | PDFium | chromium/8206 · `third_party/pdfium`（无 V8） |
-| 核心引擎 | QPDF | 12.4.3 · `third_party/qpdf`（MSVC 版 CLI + 静态库） |
-| 包管理 | vcpkg | 2026-11-30 · `~/vcpkg` |
-| Phase 3 OCR | PaddleOCR / ONNX Runtime / OpenCV | 3.8.0 / 1.32.0 / 4.10 |
-| Phase 3 签名 | cryptography (OpenSSL) | 51.0.1 |
-| Phase 4 校验 | qpdf CLI / veraPDF CLI / Java | 12.4.3 / 1.30.4 / JDK 21 |
+- [实施报告](docs/IMPLEMENTATION-REPORT.md)：工具链、Phase 1/2、原生引擎、验证数据与已知问题
+- [依赖获取](docs/DEPENDENCIES.md)：PDFium / QPDF 预编译包与工具链版本
+- [第三方许可](THIRD_PARTY_NOTICES.md)
 
-### 验证过的整条链
+## 已知限制
 
-1. `crates/pdf-core-sys` 的 bindgen 从 `pdf_engine.h` 生成 Rust 绑定 → `cargo test` **7/7 通过**
-2. CMake + MSVC 编译 `native/pdf-engine` → 产出 `pdfengine.lib`（调用需带 `/utf-8` 与 MSVC INCLUDE/LIB 环境）
-3. QPDF CLI 对测试 PDF 执行 `qpdf --check` → 无语法或流编码错误
+- 画笔笔迹重载：`/InkList` 写入正确，但前端重载只渲染外接矩形
+- 便签内容暂为占位文本，未接输入框
+- 页面重排 / 合并的 UI 交互未完成（sidecar 已有 `reorder_pages` / `merge` 命令）
+- `pdf://` 协议目前返回 404，待原生瓦片渲染接入
+- macOS 打包未做（需 macOS 环境）
+- 引擎 JSON 解析为手写实现，目前只覆盖高亮类批注；生产环境应换 JSON 库并覆盖全部类型
+- 批注存在 sidecar 与原生引擎双写，后续应统一到引擎
 
-### 环境注意事项
+## 许可
 
-- 当前用户**非管理员**：无法用 winget 装系统级工具。Rust 走官方 rustup 脚本、CMake/libclang 走 pip `--user`，均用户级安装。
-- **PDFium 不在 vcpkg 官方源**：改用 `bblanchon/pdfium-binaries` 预编译包（选无 V8 版，符合方案"默认禁用 PDF 内嵌 JS"的安全要求）。
-- **vcpkg 编译被安全策略拦截**（内部调用 `reg.exe`）：QPDF 改用官方 `msvc64` 预编译包，含 CLI + `qpdf.lib` + `qpdf_static.lib` + 头文件。
-- MSVC 编译需先设置 `INCLUDE`/`LIB` 环境变量并初始化 `vcvars64`（见项目 memory 记录）；本机 `cl.exe` 在 VS 2022 Community 下已就绪。
-- veraPDF 1.30.4 通过 izPack 自动安装 XML 静默装到 `C:\verapdf`（路径含空格导致 XML 里的 installpath 被忽略，落到默认路径，不影响使用）。CLI 入口：`java -jar ~/verapdf/bin/cli-1.30.4.jar`。用它校验测试 PDF 会返回 FAIL，符合预期——最小生成器造的文件缺 ICC 等 PDF/A 合规元数据。
-
-README 会随阶段推进持续更新。
+源码采用 [MIT License](LICENSE)。随附的第三方组件与模型许可见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

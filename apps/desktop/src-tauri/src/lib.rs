@@ -15,7 +15,6 @@ mod ocr;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command as StdCommand;
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -134,45 +133,35 @@ fn pick_multiple_pdfs(app: tauri::AppHandle) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-fn pick_save_pdf(app: tauri::AppHandle, default_name: String) -> Result<Option<String>, String> {
+fn pick_save_pdf(app: tauri::AppHandle, default_name: Option<String>) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
+    let fname = default_name.unwrap_or_else(|| "output.pdf".to_string());
     let path = app
         .dialog()
         .file()
         .add_filter("PDF 文档", &["pdf"])
-        .set_file_name(&default_name)
+        .set_file_name(&fname)
         .blocking_save_file();
     Ok(path.map(|p| p.to_string()))
 }
 
-/// 启动 PDF sidecar HTTP 服务（若尚未运行）。
-/// Phase 2 临时后端；未来切 C++ 引擎后移除。
-fn start_pdf_sidecar() {
-    // 探测服务是否已运行
-    if let Ok(out) = StdCommand::new("python")
-        .args(["-c", "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=1).status)"])
-        .output()
+#[tauri::command]
+fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "android"))]
     {
-        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "200" {
-            eprintln!("[sidecar] 已在运行");
-            return;
-        }
+        use tauri_plugin_dialog::DialogExt;
+        let path = app.dialog().file().blocking_pick_folder();
+        return Ok(path.map(|p| p.to_string()));
     }
-
-    // 脚本路径：打包后从 exe 所在目录向上找项目根
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../sidecars/pdf-worker/pdf_server.py");
-    if !script.exists() {
-        eprintln!("[sidecar] 未找到脚本: {:?}（批注功能不可用）", script);
-        return;
-    }
-    match StdCommand::new("python")
-        .arg(&script)
-        .args(["--port", "8765"])
-        .spawn()
+    #[cfg(target_os = "android")]
     {
-        Ok(child) => eprintln!("[sidecar] 已启动 pid={}", child.id()),
-        Err(e) => eprintln!("[sidecar] 启动失败: {e}"),
+        use tauri::Manager;
+        return Ok(app
+            .path()
+            .download_dir()
+            .or_else(|_| app.path().app_data_dir())
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned()));
     }
 }
 
@@ -353,6 +342,127 @@ fn native_set_form_field(path: String, page: i32, name: String, value: String) -
 }
 
 #[tauri::command]
+fn native_insert_image(
+    path: String,
+    page: i32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    png_base64: String,
+) -> Result<(), String> {
+    use base64::Engine;
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&png_base64)
+        .map_err(|e| format!("Base64 decode failed: {}", e))?;
+    let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG decode failed: {}", e))?;
+    let rgba = img.to_rgba8();
+    let (iw, ih) = rgba.dimensions();
+
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let rc = unsafe {
+        pdf_core_sys::pdf_insert_image_rgba(
+            doc.as_ptr(),
+            page - 1,
+            x,
+            y,
+            w,
+            h,
+            rgba.as_raw().as_ptr(),
+            iw as i32,
+            ih as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("pdf_insert_image_rgba failed: {}", rc));
+    }
+    doc.save_incremental(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn native_redact_rect(path: String, page: i32, x: f32, y: f32, w: f32, h: f32) -> Result<(), String> {
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let rc = unsafe { pdf_core_sys::pdf_redact_rect(doc.as_ptr(), page - 1, x, y, w, h) };
+    if rc != 0 {
+        return Err(format!("pdf_redact_rect failed: {}", rc));
+    }
+    doc.save_incremental(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn native_rotate_page(path: String, page: i32, delta_deg: i32) -> Result<(), String> {
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let rc = unsafe { pdf_core_sys::pdf_rotate_page_native(doc.as_ptr(), page - 1, delta_deg) };
+    if rc != 0 {
+        return Err(format!("pdf_rotate_page_native failed: {}", rc));
+    }
+    doc.save_incremental(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn native_delete_page(path: String, page: i32) -> Result<(), String> {
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let rc = unsafe { pdf_core_sys::pdf_delete_page_native(doc.as_ptr(), page - 1) };
+    if rc != 0 {
+        return Err(format!("pdf_delete_page_native failed: {}", rc));
+    }
+    doc.save_incremental(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn native_insert_blank_page(path: String, page: i32, width: f32, height: f32) -> Result<(), String> {
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let rc = unsafe { pdf_core_sys::pdf_insert_blank_page_native(doc.as_ptr(), page - 1, width, height) };
+    if rc != 0 {
+        return Err(format!("pdf_insert_blank_page_native failed: {}", rc));
+    }
+    doc.save_incremental(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn native_reorder_pages(path: String, order_csv: String, output: Option<String>) -> Result<(), String> {
+    let out_path = output.unwrap_or_else(|| path.clone());
+    let c_in = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
+    let c_ord = std::ffi::CString::new(order_csv).map_err(|e| e.to_string())?;
+    let c_out = std::ffi::CString::new(out_path).map_err(|e| e.to_string())?;
+    let rc = unsafe { pdf_core_sys::pdf_reorder_pages_native(c_in.as_ptr(), c_ord.as_ptr(), c_out.as_ptr()) };
+    if rc != 0 {
+        return Err(format!("pdf_reorder_pages_native failed: {}", rc));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn native_encrypt_pdf(path: String, output: String, user_pw: String, owner_pw: String) -> Result<(), String> {
+    let c_in = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
+    let c_out = std::ffi::CString::new(output).map_err(|e| e.to_string())?;
+    let c_upw = std::ffi::CString::new(user_pw).map_err(|e| e.to_string())?;
+    let c_opw = std::ffi::CString::new(owner_pw).map_err(|e| e.to_string())?;
+    let rc = unsafe {
+        pdf_core_sys::pdf_encrypt_save(c_in.as_ptr(), c_out.as_ptr(), c_upw.as_ptr(), c_opw.as_ptr())
+    };
+    if rc != 0 {
+        return Err(format!("pdf_encrypt_save failed: {}", rc));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn native_save_png_bytes(output_path: String, png_base64: String) -> Result<(), String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&png_base64)
+        .map_err(|e| format!("Base64 decode failed: {}", e))?;
+    std::fs::write(&output_path, bytes).map_err(|e| format!("写入 PNG 失败: {}", e))
+}
+
+#[tauri::command]
 fn native_ocr_png(png_base64: String) -> Result<Vec<ocr::OcrLineBox>, String> {
     ocr::recognize_png_base64(&png_base64)
 }
@@ -381,11 +491,13 @@ pub fn run() {
                 .expect("构造响应失败")
         })
         .invoke_handler(tauri::generate_handler![
-            open_document, close_document, pick_pdf, pick_multiple_pdfs, pick_save_pdf,
+            open_document, close_document, pick_pdf, pick_multiple_pdfs, pick_save_pdf, pick_folder,
             save_incremental, engine_version,
             native_extract_text, native_set_text, native_replace_text_rect, native_ocr_png,
             native_merge_pdfs, native_split_pdf, native_add_watermark,
             native_add_comment, native_add_signature, native_get_form_fields, native_set_form_field,
+            native_insert_image, native_redact_rect, native_rotate_page, native_delete_page,
+            native_insert_blank_page, native_reorder_pages, native_encrypt_pdf, native_save_png_bytes,
             read_pdf_bytes
         ])
         .run(tauri::generate_context!())

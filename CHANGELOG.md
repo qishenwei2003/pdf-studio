@@ -3,6 +3,24 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] - 2026-12-13
+
+商业级界面重构与核心原生能力补齐版本（纯原生零 sidecar 依赖，支持 Windows x64 与 Android arm64）。
+
+### 新增
+
+- **商业级 UI 重构**
+  - 5 标签 Ribbon 功能区（主页 / 编辑 / 批注 / 页面 / 保护与工具）与快速访问工具栏
+  - 4 标签集成侧边栏（页面缩略图 / 文档大纲 / 批注汇总 / 全文搜索）与底部状态栏
+  - 暗色专业 / 浅色商业双主题切换、统一线性 SVG 图标库、非阻塞 Toast 提示、文件拖放与最近文档卡片
+  - 独立商业弹窗与抽屉：手写/文字/上传透明签名弹窗、页面缩略图组织器、AES-256 密码保护、PDF 拆分提取、AcroForm 表单抽屉、水印实时预览
+- **底层原生 C++ / Rust 引擎与 MCP 扩展**
+  - 原生透明图片与电子签名永久嵌入 (`native_insert_image`)
+  - 永久密文涂黑并抹除底层对象 (`native_redact_rect`)
+  - 原生页面旋转、删除页、插入 A4 空白页、页面顺序重排 (`native_rotate_page` / `native_delete_page` / `native_insert_blank_page` / `native_reorder_pages`)
+  - Windows 端 QPDF R6 AES-256 强加密 (`native_encrypt_pdf`) 与高清 PNG 导出 (`native_save_png_bytes`)
+  - MCP Server (`tools/pdf-mcp-server.mjs`) 扩展至 12 个原生工具
+
 ## [0.1.0] - 2026-12-12
 
 首个可用版本：阅读器 + 批注 + 页面操作 + 原生增量保存（保留签名），提供 Windows 与 Android 构建。

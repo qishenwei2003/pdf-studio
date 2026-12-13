@@ -37,8 +37,12 @@ export function AnnotationLayer({
   const editBold = useAnnotationStore((s) => s.editBold);
   const editItalic = useAnnotationStore((s) => s.editItalic);
   const editUnderline = useAnnotationStore((s) => s.editUnderline);
+  const pendingSignaturePng = useAnnotationStore((s) => s.pendingSignaturePng);
+  const setPendingSignaturePng = useAnnotationStore((s) => s.setPendingSignaturePng);
+  const setTool = useAnnotationStore((s) => s.setTool);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [draft, setDraft] = useState<{ kind: string; rect?: number[]; points?: Point[] } | null>(null);
+  const [pendingNote, setPendingNote] = useState<{ x: number; y: number; text: string } | null>(null);
   const drawing = useRef(false);
   const start = useRef<Point>({ x: 0, y: 0 });
   const svgRef = useRef<SVGSVGElement>(null);
@@ -149,7 +153,7 @@ export function AnnotationLayer({
   };
 
   const onMouseDown = (e: React.MouseEvent) => {
-    if (tool === 'select') return;
+    if (tool === 'select' || tool === 'hand') return;
     e.stopPropagation();
     const p = toSvg(e);
     if (tool === 'editText') {
@@ -157,45 +161,54 @@ export function AnnotationLayer({
     }
     if (tool === 'signature') {
       e.preventDefault();
-      const signer = window.prompt('请输入电子签名人姓名：', 'Qiwei');
-      if (!signer || !signer.trim()) return;
+      if (!pendingSignaturePng) {
+        window.dispatchEvent(new CustomEvent('open-signature-modal'));
+        return;
+      }
       if (isTauri() && filePath) {
-        const pdfY = Math.max(20, pageSize.height - p.y - 22);
-        void invoke('native_add_signature', {
+        const sigW = 140;
+        const sigH = 48;
+        const pdfY = Math.max(12, pageSize.height - p.y - sigH);
+        void invoke('native_insert_image', {
           path: filePath,
           page: pageNumber,
           x: p.x,
           y: pdfY,
-          signer: signer.trim(),
-        }).then(() => {
-          window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
-          onMutated();
-        });
+          w: sigW,
+          h: sigH,
+          pngBase64: pendingSignaturePng,
+        })
+          .then(() => {
+            setPendingSignaturePng(null);
+            setTool('select');
+            window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
+            window.dispatchEvent(
+              new CustomEvent('app-toast', { detail: { message: '已将电子签名永久嵌入 PDF 页面', type: 'success' } }),
+            );
+            onMutated();
+          })
+          .catch((err) => {
+            window.dispatchEvent(
+              new CustomEvent('app-toast', { detail: { message: `嵌入签名失败: ${String(err)}`, type: 'error' } }),
+            );
+          });
       }
       return;
     }
     if (tool === 'text') {
       e.preventDefault();
-      const noteText = window.prompt('请输入注释内容：', '批注');
-      if (!noteText || !noteText.trim()) return;
-      if (isTauri() && filePath) {
-        const pdfY = Math.max(20, pageSize.height - p.y);
-        void invoke('native_add_comment', {
-          path: filePath,
-          page: pageNumber,
-          x: p.x,
-          y: pdfY,
-          text: noteText.trim(),
-        }).then(() => {
-          window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
-          onMutated();
-        });
-        return;
-      }
+      setPendingNote({ x: p.x, y: p.y, text: '' });
+      return;
     }
     if (tool === 'addImage') {
       pendingImgPos.current = { x: p.x, y: p.y };
       imgInputRef.current?.click();
+      return;
+    }
+    if (tool === 'redact') {
+      start.current = p;
+      drawing.current = true;
+      setDraft({ kind: 'redact', rect: [p.x, p.y, p.x, p.y] });
       return;
     }
     if (!editDocId) return;
@@ -216,7 +229,7 @@ export function AnnotationLayer({
   };
 
   const onMouseUp = async () => {
-    if (!drawing.current || !editDocId) return;
+    if (!drawing.current) return;
     drawing.current = false;
     const d = draft;
     setDraft(null);
@@ -229,6 +242,36 @@ export function AnnotationLayer({
       Math.max(r[0], r[2]),
       pageSize.height - Math.min(r[1], r[3]),
     ];
+
+    if (tool === 'redact' && d.rect) {
+      const r = toPdfRect(d.rect);
+      const rw = r[2] - r[0];
+      const rh = r[3] - r[1];
+      if (rw >= 4 && rh >= 4 && isTauri() && filePath) {
+        try {
+          await invoke('native_redact_rect', {
+            path: filePath,
+            page: pageNumber,
+            x: r[0],
+            y: r[1],
+            w: rw,
+            h: rh,
+          });
+          window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
+          window.dispatchEvent(
+            new CustomEvent('app-toast', { detail: { message: '已永久涂黑并移除底层敏感信息', type: 'success' } }),
+          );
+          onMutated();
+        } catch (err) {
+          window.dispatchEvent(
+            new CustomEvent('app-toast', { detail: { message: `密文涂黑失败: ${String(err)}`, type: 'error' } }),
+          );
+        }
+      }
+      return;
+    }
+
+    if (!editDocId) return;
 
     let annot: Record<string, unknown>;
     let rect: number[];
@@ -247,13 +290,6 @@ export function AnnotationLayer({
       rect = toPdfRect(d.rect);
       if (tool === 'square') {
         annot = { subtype: 'Square', rect, color: hexToPdfColor(color), opacity: 0.15 };
-      } else if (tool === 'text') {
-        // 便签：小图标放在点击处，弹出输入内容
-        const noteText = window.prompt('请输入便签内容：', '便签');
-        if (noteText === null || !noteText.trim()) return;
-        const r = toPdfRect([start.current.x, start.current.y, start.current.x + 20, start.current.y + 20]);
-        annot = { subtype: 'Text', rect: r, contents: noteText.trim(), color: hexToPdfColor(color), icon: 'Comment' };
-        rect = r;
       } else {
         annot = {
           subtype: tool === 'underline' ? 'Underline' : 'Highlight',
@@ -352,7 +388,9 @@ export function AnnotationLayer({
           onMutated();
         })
         .catch((err) => {
-          alert(`修改 PDF 原文字失败: ${String(err)}`);
+          window.dispatchEvent(
+            new CustomEvent('app-toast', { detail: { message: `修改 PDF 原文字失败: ${String(err)}`, type: 'error' } }),
+          );
         });
       setEditingText(null);
       return;
@@ -374,15 +412,93 @@ export function AnnotationLayer({
     if (!file || !pos) return;
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
+      if (typeof reader.result !== 'string') return;
+      const dataUrl = reader.result;
+      const img = new Image();
+      img.onload = () => {
+        const targetW = 160;
+        const targetH = Math.max(24, Math.round((targetW / Math.max(1, img.naturalWidth)) * img.naturalHeight));
+        if (isTauri() && filePath) {
+          const off = document.createElement('canvas');
+          off.width = Math.min(1200, Math.max(1, img.naturalWidth));
+          off.height = Math.round((off.width / Math.max(1, img.naturalWidth)) * img.naturalHeight);
+          const ctx = off.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(img, 0, 0, off.width, off.height);
+          const pngBase64 = off.toDataURL('image/png').split(',')[1];
+          const pdfY = Math.max(12, pageSize.height - pos.y - targetH);
+          void invoke('native_insert_image', {
+            path: filePath,
+            page: pageNumber,
+            x: pos.x,
+            y: pdfY,
+            w: targetW,
+            h: targetH,
+            pngBase64,
+          })
+            .then(() => {
+              window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
+              window.dispatchEvent(
+                new CustomEvent('app-toast', { detail: { message: '已将图片永久写入 PDF 页面', type: 'success' } }),
+              );
+              onMutated();
+            })
+            .catch((err) => {
+              window.dispatchEvent(
+                new CustomEvent('app-toast', { detail: { message: `插入图片失败: ${String(err)}`, type: 'error' } }),
+              );
+            });
+          return;
+        }
         setInlineImages((prev) => [
           ...prev,
-          { id: `img-${Date.now()}`, x: pos.x, y: pos.y, w: 140, h: 100, src: reader.result as string },
+          { id: `img-${Date.now()}`, x: pos.x, y: pos.y, w: targetW, h: targetH, src: dataUrl },
         ]);
-      }
+      };
+      img.src = dataUrl;
     };
     reader.readAsDataURL(file);
     e.target.value = '';
+  };
+
+  const submitPendingNote = async () => {
+    if (!pendingNote) return;
+    const text = pendingNote.text.trim();
+    const pos = { x: pendingNote.x, y: pendingNote.y };
+    setPendingNote(null);
+    if (!text) return;
+    if (isTauri() && filePath) {
+      const pdfY = Math.max(20, pageSize.height - pos.y);
+      try {
+        await invoke('native_add_comment', {
+          path: filePath,
+          page: pageNumber,
+          x: pos.x,
+          y: pdfY,
+          text,
+        });
+        window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
+        window.dispatchEvent(
+          new CustomEvent('app-toast', { detail: { message: '已写入注释到 PDF 页面', type: 'success' } }),
+        );
+        onMutated();
+      } catch (err) {
+        window.dispatchEvent(
+          new CustomEvent('app-toast', { detail: { message: `添加注释失败: ${String(err)}`, type: 'error' } }),
+        );
+      }
+      return;
+    }
+    if (editDocId) {
+      const r = [pos.x, pageSize.height - (pos.y + 20), pos.x + 20, pageSize.height - pos.y];
+      await pdfEditor.addAnnotation(editDocId, pageNumber, {
+        subtype: 'Text',
+        rect: r,
+        contents: text,
+        color: hexToPdfColor(color),
+      });
+      onMutated();
+    }
   };
 
   return (
@@ -396,8 +512,8 @@ export function AnnotationLayer({
         viewBox={`0 0 ${w} ${h}`}
         style={{
           position: 'absolute', top: 0, left: 0,
-          cursor: tool === 'select' ? 'default' : tool === 'editText' ? 'text' : 'crosshair',
-          pointerEvents: tool === 'select' ? 'none' : 'all',
+          cursor: tool === 'select' ? 'default' : tool === 'hand' ? 'grab' : tool === 'editText' ? 'text' : 'crosshair',
+          pointerEvents: tool === 'select' || tool === 'hand' ? 'none' : 'all',
         }}
         onMouseDown={onMouseDown}
         onMouseMove={onMouseMove}
@@ -477,8 +593,8 @@ export function AnnotationLayer({
           y={Math.min(draft.rect[1], draft.rect[3]) * scale}
           width={Math.abs(draft.rect[2] - draft.rect[0]) * scale}
           height={Math.abs(draft.rect[3] - draft.rect[1]) * scale}
-          fill="rgba(255,214,51,0.35)"
-          stroke="#d97706"
+          fill={draft.kind === 'redact' ? 'rgba(185, 28, 28, 0.35)' : 'rgba(255,214,51,0.35)'}
+          stroke={draft.kind === 'redact' ? '#ef4444' : '#d97706'}
           strokeWidth={1.5}
           strokeDasharray="4 2"
           pointerEvents="none"
@@ -494,6 +610,35 @@ export function AnnotationLayer({
         />
       )}
     </svg>
+    {pendingNote && (
+      <div
+        className="floating-note-popover"
+        style={{
+          position: 'absolute',
+          left: Math.min(Math.max(8, pendingNote.x * scale), Math.max(8, w - 230)),
+          top: Math.min(Math.max(8, pendingNote.y * scale), Math.max(8, h - 90)),
+          zIndex: 45,
+          pointerEvents: 'all',
+        }}
+        onMouseDown={(ev) => ev.stopPropagation()}
+      >
+        <input
+          autoFocus
+          className="text-input"
+          placeholder="输入注释内容，回车确定"
+          value={pendingNote.text}
+          onChange={(e) => setPendingNote({ ...pendingNote, text: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void submitPendingNote();
+            if (e.key === 'Escape') setPendingNote(null);
+          }}
+        />
+        <div className="floating-note-actions">
+          <button className="btn btn-sm" onClick={() => setPendingNote(null)}>取消</button>
+          <button className="btn btn-sm btn-primary" onClick={() => void submitPendingNote()}>确定</button>
+        </div>
+      </div>
+    )}
     {editingText && (
       <input
         autoFocus

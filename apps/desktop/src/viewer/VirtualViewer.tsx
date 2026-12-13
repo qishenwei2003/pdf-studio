@@ -35,6 +35,10 @@ export function VirtualViewer({
   const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
   const [sizes, setSizes] = useState<Map<number, PageSize>>(new Map());
   const scrollRaf = useRef(0);
+  const panRef = useRef<{ active: boolean; startX: number; startY: number; scrollLeft: number; scrollTop: number }>({
+    active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0,
+  });
+  const [panning, setPanning] = useState(false);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -130,7 +134,36 @@ export function VirtualViewer({
   for (let p = startPage; p <= endPage; p++) visiblePages.push(p);
 
   return (
-    <div className="viewer-scroll" ref={containerRef} onScroll={handleScroll}>
+    <div
+      className="viewer-scroll"
+      ref={containerRef}
+      onScroll={handleScroll}
+      style={{ cursor: annotationTool === 'hand' ? (panning ? 'grabbing' : 'grab') : undefined }}
+      onMouseDown={(e) => {
+        if (annotationTool !== 'hand' || !containerRef.current) return;
+        panRef.current = {
+          active: true,
+          startX: e.clientX,
+          startY: e.clientY,
+          scrollLeft: containerRef.current.scrollLeft,
+          scrollTop: containerRef.current.scrollTop,
+        };
+        setPanning(true);
+      }}
+      onMouseMove={(e) => {
+        if (!panRef.current.active || !containerRef.current) return;
+        containerRef.current.scrollLeft = panRef.current.scrollLeft - (e.clientX - panRef.current.startX);
+        containerRef.current.scrollTop = panRef.current.scrollTop - (e.clientY - panRef.current.startY);
+      }}
+      onMouseUp={() => {
+        panRef.current.active = false;
+        setPanning(false);
+      }}
+      onMouseLeave={() => {
+        panRef.current.active = false;
+        setPanning(false);
+      }}
+    >
       <div className="viewer-spacer" style={{ height: totalHeight, position: 'relative' }}>
         {visiblePages.map((p) => (
           <div

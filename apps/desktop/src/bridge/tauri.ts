@@ -63,6 +63,26 @@ export async function saveIncrementalViaTauri(
   });
 }
 
+export async function openPdfByPathViaTauri(path: string): Promise<
+  { name: string; data: ArrayBuffer; docId?: string; path?: string } | null
+> {
+  if (!isTauri()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const result = await invoke<TauriOpenResult>('open_document', { path });
+  return {
+    name: result.name,
+    data: base64ToArrayBuffer(result.data),
+    docId: result.docId,
+    path,
+  };
+}
+
+export async function pickFolderViaTauri(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<string | null>('pick_folder');
+}
+
 export async function engineVersionViaTauri(): Promise<string | null> {
   if (!isTauri()) return null;
   const { invoke } = await import('@tauri-apps/api/core');

@@ -2,6 +2,14 @@ import { create } from 'zustand';
 import type { DocumentHandle, OutlineNode, SearchHit } from '../types/pdf';
 import { backend } from '../bridge/PdfJsBackend';
 
+export type SidebarTab = 'thumbnails' | 'outline' | 'annotations' | 'search';
+
+export interface RecentFileEntry {
+  name: string;
+  path: string;
+  openedAt: number;
+}
+
 export interface DocSession {
   docId: string;
   name: string;
@@ -26,7 +34,7 @@ interface DocumentState {
   query: string;
   hits: SearchHit[];
   searching: boolean;
-  sidebar: 'outline' | 'search' | null;
+  sidebar: SidebarTab | null;
 
   openFiles: (files: File[]) => Promise<void>;
   /** Tauri 宿主读取的字节流（来自原生文件对话框） */
@@ -40,7 +48,7 @@ interface DocumentState {
   ensureOutline: (docId: string) => Promise<void>;
   setQuery: (q: string) => void;
   runSearch: () => Promise<void>;
-  setSidebar: (s: 'outline' | 'search' | null) => void;
+  setSidebar: (s: SidebarTab | null) => void;
 }
 
 export const useDocumentStore = create<DocumentState>((set, get) => ({
@@ -52,7 +60,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   query: '',
   hits: [],
   searching: false,
-  sidebar: 'outline',
+  sidebar: 'thumbnails',
 
   openFiles: async (files) => {
     if (files.length === 0) return;

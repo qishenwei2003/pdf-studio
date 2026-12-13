@@ -20,6 +20,10 @@
 #include "fpdf_text.h"
 #include "fpdf_ppo.h"
 #include "fpdf_annot.h"
+#ifdef _WIN32
+#include <qpdf/QPDF.hh>
+#include <qpdf/QPDFWriter.hh>
+#endif
 #include "fpdf_annot.h"
 
 #include <cstdlib>
@@ -948,6 +952,184 @@ int pdf_set_form_field_value(pdf_document_t* doc, int page_index, const char* fi
     if (updated) FPDFPage_GenerateContent(page);
     FPDF_ClosePage(page);
     return updated ? 0 : -3;
+}
+
+int pdf_insert_image_rgba(
+    pdf_document_t* doc,
+    int page_index,
+    float x,
+    float y,
+    float w,
+    float h,
+    const uint8_t* rgba,
+    int img_w,
+    int img_h
+) {
+    PdfDocumentImpl* impl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_docs_mutex);
+        auto it = g_docs.find(doc);
+        if (it != g_docs.end()) impl = it->second;
+    }
+    if (!impl || !impl->pdfium_doc || !rgba || img_w <= 0 || img_h <= 0) return -1;
+    FPDF_PAGE page = FPDF_LoadPage(impl->pdfium_doc, page_index);
+    if (!page) return -2;
+
+    const int stride = img_w * 4;
+    std::vector<uint8_t> bgra(static_cast<size_t>(stride) * static_cast<size_t>(img_h));
+    for (size_t i = 0; i < bgra.size(); i += 4) {
+        bgra[i + 0] = rgba[i + 2]; // B
+        bgra[i + 1] = rgba[i + 1]; // G
+        bgra[i + 2] = rgba[i + 0]; // R
+        bgra[i + 3] = rgba[i + 3]; // A
+    }
+
+    FPDF_BITMAP bmp = FPDFBitmap_CreateEx(img_w, img_h, FPDFBitmap_BGRA, bgra.data(), stride);
+    if (!bmp) {
+        FPDF_ClosePage(page);
+        return -3;
+    }
+
+    FPDF_PAGEOBJECT img_obj = FPDFPageObj_NewImageObj(impl->pdfium_doc);
+    if (!img_obj || !FPDFImageObj_SetBitmap(&page, 1, img_obj, bmp)) {
+        if (img_obj) FPDFPageObj_Destroy(img_obj);
+        FPDFBitmap_Destroy(bmp);
+        FPDF_ClosePage(page);
+        return -4;
+    }
+
+    FS_MATRIX mat{w, 0.0f, 0.0f, h, x, y};
+    FPDFPageObj_SetMatrix(img_obj, &mat);
+    FPDFPage_InsertObject(page, img_obj);
+    FPDFPage_GenerateContent(page);
+
+    FPDFBitmap_Destroy(bmp);
+    FPDF_ClosePage(page);
+    return 0;
+}
+
+int pdf_redact_rect(pdf_document_t* doc, int page_index, float x, float y, float w, float h) {
+    PdfDocumentImpl* impl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_docs_mutex);
+        auto it = g_docs.find(doc);
+        if (it != g_docs.end()) impl = it->second;
+    }
+    if (!impl || !impl->pdfium_doc) return -1;
+    FPDF_PAGE page = FPDF_LoadPage(impl->pdfium_doc, page_index);
+    if (!page) return -2;
+
+    float rx1 = x, ry1 = y, rx2 = x + w, ry2 = y + h;
+    int count = FPDFPage_CountObjects(page);
+    for (int i = count - 1; i >= 0; --i) {
+        FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
+        int tp = FPDFPageObj_GetType(obj);
+        if (tp != FPDF_PAGEOBJ_TEXT && tp != FPDF_PAGEOBJ_IMAGE) continue;
+        float l = 0, b = 0, r = 0, t = 0;
+        if (FPDFPageObj_GetBounds(obj, &l, &b, &r, &t)) {
+            if (r >= rx1 && l <= rx2 && t >= ry1 && b <= ry2) {
+                FPDFPage_RemoveObject(page, obj);
+            }
+        }
+    }
+
+    FPDF_PAGEOBJECT black = FPDFPageObj_CreateNewRect(x, y, w, h);
+    if (black) {
+        FPDFPageObj_SetFillColor(black, 12, 12, 14, 255);
+        FPDFPath_SetDrawMode(black, FPDF_FILLMODE_WINDING, 0);
+        FPDFPage_InsertObject(page, black);
+    }
+    FPDFPage_GenerateContent(page);
+    FPDF_ClosePage(page);
+    return 0;
+}
+
+int pdf_rotate_page_native(pdf_document_t* doc, int page_index, int delta_deg) {
+    PdfDocumentImpl* impl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_docs_mutex);
+        auto it = g_docs.find(doc);
+        if (it != g_docs.end()) impl = it->second;
+    }
+    if (!impl || !impl->pdfium_doc) return -1;
+    FPDF_PAGE page = FPDF_LoadPage(impl->pdfium_doc, page_index);
+    if (!page) return -2;
+    int cur = FPDFPage_GetRotation(page); // 0=0, 1=90, 2=180, 3=270
+    int steps = ((delta_deg / 90) % 4 + 4) % 4;
+    FPDFPage_SetRotation(page, (cur + steps) % 4);
+    FPDFPage_GenerateContent(page);
+    FPDF_ClosePage(page);
+    return 0;
+}
+
+int pdf_delete_page_native(pdf_document_t* doc, int page_index) {
+    PdfDocumentImpl* impl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_docs_mutex);
+        auto it = g_docs.find(doc);
+        if (it != g_docs.end()) impl = it->second;
+    }
+    if (!impl || !impl->pdfium_doc) return -1;
+    if (FPDF_GetPageCount(impl->pdfium_doc) <= 1) return -2;
+    FPDFPage_Delete(impl->pdfium_doc, page_index);
+    impl->page_count = FPDF_GetPageCount(impl->pdfium_doc);
+    return 0;
+}
+
+int pdf_insert_blank_page_native(pdf_document_t* doc, int page_index, float width, float height) {
+    PdfDocumentImpl* impl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_docs_mutex);
+        auto it = g_docs.find(doc);
+        if (it != g_docs.end()) impl = it->second;
+    }
+    if (!impl || !impl->pdfium_doc) return -1;
+    FPDF_PAGE page = FPDFPage_New(impl->pdfium_doc, page_index, width > 10 ? width : 595.0, height > 10 ? height : 842.0);
+    if (!page) return -2;
+    FPDFPage_GenerateContent(page);
+    FPDF_ClosePage(page);
+    impl->page_count = FPDF_GetPageCount(impl->pdfium_doc);
+    return 0;
+}
+
+int pdf_reorder_pages_native(const char* input_path, const char* order_csv, const char* output_path) {
+    if (!input_path || !order_csv || !output_path) return -1;
+    FPDF_DOCUMENT src = FPDF_LoadDocument(input_path, nullptr);
+    if (!src) return -2;
+    FPDF_DOCUMENT out = FPDF_CreateNewDocument();
+    if (!out) {
+        FPDF_CloseDocument(src);
+        return -3;
+    }
+    FPDF_BOOL ok = FPDF_ImportPages(out, src, order_csv, 0);
+    FPDF_CloseDocument(src);
+    if (!ok) {
+        FPDF_CloseDocument(out);
+        return -4;
+    }
+    bool saved = save_fpdf_to_path(out, output_path, FPDF_NO_INCREMENTAL);
+    FPDF_CloseDocument(out);
+    return saved ? 0 : -5;
+}
+
+int pdf_encrypt_save(const char* input_path, const char* output_path, const char* user_pw, const char* owner_pw) {
+#ifdef _WIN32
+    if (!input_path || !output_path || !user_pw) return -1;
+    try {
+        QPDF qpdf;
+        qpdf.processFile(input_path);
+        QPDFWriter w(qpdf, output_path);
+        const char* opw = (owner_pw && *owner_pw) ? owner_pw : user_pw;
+        w.setR6EncryptionParameters(user_pw, opw, true, true, true, true, true, true, qpdf_r3p_full, true);
+        w.write();
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+#else
+    (void)input_path; (void)output_path; (void)user_pw; (void)owner_pw;
+    return -99;
+#endif
 }
 
 } // extern "C"

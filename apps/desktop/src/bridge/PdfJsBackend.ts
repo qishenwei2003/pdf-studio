@@ -367,4 +367,4 @@ export class PdfJsBackend implements PdfBackend<Doc> {
   }
 }
 
-export const backend: PdfBackend<Doc> = new PdfJsBackend();
+export const backend = new PdfJsBackend();

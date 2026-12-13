@@ -1,367 +1,685 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { useDocumentStore } from './store/documentStore';
-import { Toolbar } from './components/Toolbar';
+import { useDocumentStore, type RecentFileEntry } from './store/documentStore';
+import { useAnnotationStore } from './store/annotationStore';
+import { getCommandStack } from './store/commandStack';
+import { pdfEditor } from './bridge/pdfEditor';
+import { backend } from './bridge/PdfJsBackend';
+import {
+  isTauri,
+  openPdfByPathViaTauri,
+  openPdfViaTauri,
+  saveIncrementalViaTauri,
+} from './bridge/tauri';
+import { RibbonToolbar } from './components/RibbonToolbar';
 import { TabBar } from './components/TabBar';
 import { Sidebar } from './components/Sidebar';
-import { AnnotToolbar } from './components/AnnotToolbar';
+import { StatusBar } from './components/StatusBar';
+import { FormPanel } from './components/FormPanel';
 import { WatermarkModal, type WatermarkConfig } from './components/WatermarkModal';
+import { SignatureModal } from './components/SignatureModal';
+import { PageOrganizerModal } from './components/PageOrganizerModal';
+import { EncryptModal } from './components/EncryptModal';
+import { SplitModal } from './components/SplitModal';
+import { IconFolderOpen, IconLayers } from './components/Icons';
 import { VirtualViewer } from './viewer/VirtualViewer';
-import { backend } from './bridge/PdfJsBackend';
-import { isTauri, openPdfViaTauri, saveIncrementalViaTauri } from './bridge/tauri';
-import { pdfEditor } from './bridge/pdfEditor';
-import { getCommandStack } from './store/commandStack';
-import { useAnnotationStore } from './store/annotationStore';
 
-export default function App() {
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [jumpToken, setJumpToken] = useState<{ page: number; seq: number } | null>(null);
-  const jumpSeq = useRef(0);
-  const [saving, setSaving] = useState(false);
-  const [watermarkOpen, setWatermarkOpen] = useState(false);
-  const [stackTick, setStackTick] = useState(0);
-  /** docId -> 源文件路径（Tauri 原生增量保存需要） */
-  const [sourcePaths, setSourcePaths] = useState<Map<string, string>>(new Map());
+const RECENT_KEY = 'pdf-studio-recent-files';
 
+const TOOL_LABELS: Record<string, string> = {
+  select: '选择指针',
+  hand: '抓手漫游',
+  editText: '点击编辑文字 (AI OCR)',
+  text: '添加文本注释',
+  addImage: '插入图片',
+  highlight: '荧光高亮',
+  underline: '下划线',
+  ink: '自由画笔',
+  square: '矩形框',
+  signature: '放置电子签名',
+  redact: '永久密文涂黑',
+};
+
+interface ToastEntry {
+  id: number;
+  message: string;
+  type: 'success' | 'error' | 'info';
+}
+
+function loadRecentFiles(): RecentFileEntry[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_KEY);
+    return raw ? (JSON.parse(raw) as RecentFileEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function App() {
   const {
-    sessions, activeId, loading, error, openFiles, openBuffer,
-    setCurrentPage, setScrollTop,
+    sessions,
+    activeId,
+    loading,
+    error,
+    sidebar,
+    openFiles,
+    openBuffer,
+    setCurrentPage,
+    setZoom,
+    setFitMode,
+    setScrollTop,
+    setSidebar,
   } = useDocumentStore();
 
-  const session = sessions.find((s) => s.docId === activeId);
-  const currentPage = session?.currentPage ?? 1;
-  const numPages = session?.numPages ?? 0;
-  const zoom = session?.zoom ?? 1;
-  const fitMode = session?.fitMode ?? 'width';
+  const {
+    tool,
+    color,
+    revision,
+    filePath,
+    setTool,
+    setEditDocId,
+    setFilePath,
+    setPendingSignaturePng,
+    bumpRevision,
+  } = useAnnotationStore();
 
-  const { tool, color, editDocId, revision, setEditDocId, setFilePath, bumpRevision } = useAnnotationStore();
+  const active = sessions.find((s) => s.docId === activeId) ?? null;
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const viewerAreaRef = useRef<HTMLDivElement>(null);
+  const [jumpTo, setJumpTo] = useState<number | null>(null);
+  const [viewerWidth, setViewerWidth] = useState(900);
+  const [viewerHeight, setViewerHeight] = useState(700);
+  const [pageSize, setPageSize] = useState({ width: 595, height: 842 });
+  const [draggingFile, setDraggingFile] = useState(false);
+  const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(loadRecentFiles);
+  const [toasts, setToasts] = useState<ToastEntry[]>([]);
 
-  // 适宽/适页
-  const [containerWidth, setContainerWidth] = useState(900);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const resizeObs = useRef<ResizeObserver | null>(null);
-  const attachViewport = useCallback((node: HTMLDivElement | null) => {
-    if (!node) { resizeObs.current?.disconnect(); return; }
-    viewportRef.current = node;
-    resizeObs.current?.disconnect();
-    const ro = new ResizeObserver(() => setContainerWidth(node.clientWidth));
-    ro.observe(node);
-    setContainerWidth(node.clientWidth);
-    resizeObs.current = ro;
+  // 模态框与右侧表单抽屉状态
+  const [watermarkOpen, setWatermarkOpen] = useState(false);
+  const [signatureOpen, setSignatureOpen] = useState(false);
+  const [organizerOpen, setOrganizerOpen] = useState(false);
+  const [encryptOpen, setEncryptOpen] = useState(false);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [formPanelOpen, setFormPanelOpen] = useState(false);
+
+  const pushToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3400);
   }, []);
 
-  const [fitScale, setFitScale] = useState<number | null>(null);
-  const [fitPageScale, setFitPageScale] = useState<number | null>(null);
-  const fitTokenRef = useRef('');
-  const fitToken = session ? `${session.docId}|${fitMode}|${Math.round(containerWidth)}` : '';
-  if (session && fitMode !== 'custom' && fitToken !== fitTokenRef.current) {
-    fitTokenRef.current = fitToken;
-    void backend.getPageSize(session.docId, 1).then((s) => {
-      setFitScale((containerWidth - 80) / s.width);
-      const vh = viewportRef.current?.clientHeight ?? 800;
-      setFitPageScale(Math.min((containerWidth - 80) / s.width, (vh - 80) / s.height));
-    }).catch(() => {});
-  }
-  const effectiveZoom = fitMode === 'width' && fitScale != null ? fitScale
-    : fitMode === 'page' && fitPageScale != null ? fitPageScale : zoom;
+  const recordRecentFile = useCallback((name: string, path?: string) => {
+    if (!path) return;
+    setRecentFiles((prev) => {
+      const next = [{ name, path, openedAt: Date.now() }, ...prev.filter((x) => x.path !== path)].slice(0, 8);
+      window.localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
 
-  const jumpTo = useCallback((page: number) => {
-    if (!activeId || page < 1 || page > numPages) return;
-    setCurrentPage(activeId, page);
-    setJumpToken({ page, seq: ++jumpSeq.current });
-  }, [activeId, numPages, setCurrentPage]);
+  useEffect(() => {
+    const onToast = (e: Event) => {
+      const detail = (e as CustomEvent<{ message: string; type?: 'success' | 'error' | 'info' }>).detail;
+      if (detail?.message) pushToast(detail.message, detail.type ?? 'info');
+    };
+    const onOpenSig = () => setSignatureOpen(true);
+    window.addEventListener('app-toast', onToast);
+    window.addEventListener('open-signature-modal', onOpenSig);
+    return () => {
+      window.removeEventListener('app-toast', onToast);
+      window.removeEventListener('open-signature-modal', onOpenSig);
+    };
+  }, [pushToast]);
 
-  // 打开文档：PDF.js 用于显示，sidecar 同时打开用于编辑
-  const openIntoEditor = useCallback(async (name: string, data: ArrayBuffer, path?: string) => {
-    try {
-      let result: { docId: string; path?: string };
-      if (path) {
-        result = await pdfEditor.open(path);
-      } else {
-        result = await pdfEditor.openBytes(data, name);
+  // 监听视口尺寸以计算自适应宽度/整页倍率
+  useEffect(() => {
+    const el = viewerAreaRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      setViewerWidth(el.clientWidth);
+      setViewerHeight(el.clientHeight);
+    });
+    ro.observe(el);
+    setViewerWidth(el.clientWidth);
+    setViewerHeight(el.clientHeight);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    backend
+      .getPageSize(active.docId, active.currentPage)
+      .then(setPageSize)
+      .catch(() => {});
+  }, [active?.docId, active?.currentPage]);
+
+  const effectiveScale = active
+    ? active.fitMode === 'width'
+      ? Math.max(0.25, Math.min(4, (viewerWidth - 56) / pageSize.width))
+      : active.fitMode === 'page'
+        ? Math.max(0.25, Math.min(4, Math.min((viewerWidth - 56) / pageSize.width, (viewerHeight - 40) / pageSize.height)))
+        : active.zoom
+    : 1;
+
+  // 原生编辑/改字/页面变动后从磁盘无感热重载当前页面
+  const reloadFromPath = useCallback(
+    async (targetPath: string) => {
+      if (!isTauri()) return;
+      try {
+        const rawBytes = await invoke<number[]>('read_pdf_bytes', { path: targetPath });
+        const uint8 = new Uint8Array(rawBytes);
+        const state = useDocumentStore.getState();
+        const curSession = state.sessions.find((s) => s.docId === state.activeId);
+        const keepPage = curSession?.currentPage ?? 1;
+        const keepZoom = curSession?.zoom ?? 1;
+        const keepFit = curSession?.fitMode ?? 'width';
+        const keepScroll = curSession?.scrollTop ?? 0;
+        const name = curSession?.name ?? targetPath.split(/[\\/]/).pop() ?? 'document.pdf';
+        if (curSession) await state.closeDoc(curSession.docId);
+        await useDocumentStore.getState().openBuffer(name, uint8.buffer);
+        const newId = useDocumentStore.getState().activeId;
+        if (newId) {
+          useDocumentStore.getState().setFitMode(newId, keepFit);
+          if (keepFit === 'custom') useDocumentStore.getState().setZoom(newId, keepZoom);
+          useDocumentStore.getState().setCurrentPage(newId, keepPage);
+          useDocumentStore.getState().setScrollTop(newId, keepScroll);
+          setJumpTo(keepPage);
+          setTimeout(() => setJumpTo(null), 150);
+        }
+        setFilePath(targetPath);
+        bumpRevision();
+      } catch (err) {
+        pushToast(`重载文档失败: ${String(err)}`, 'error');
       }
-      setEditDocId(result.docId);
-    } catch (e) {
-      console.warn('[editor] sidecar 不可用，批注功能禁用', e);
-    }
-  }, [activeId, setEditDocId]);
+    },
+    [bumpRevision, pushToast, setFilePath],
+  );
+
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const targetPath = (ev as CustomEvent<{ path: string }>).detail?.path ?? filePath;
+      if (targetPath) void reloadFromPath(targetPath);
+    };
+    window.addEventListener('pdf-content-updated', handler);
+    return () => window.removeEventListener('pdf-content-updated', handler);
+  }, [filePath, reloadFromPath]);
 
   const handleOpen = useCallback(async () => {
     if (isTauri()) {
-      try {
-        const result = await openPdfViaTauri();
-        if (result) {
-          await openBuffer(result.name, result.data);
-          if (result.path) {
-            setFilePath(result.path);
-            // activeId 此时已由 openBuffer 更新
-            const docId = useDocumentStore.getState().activeId;
-            if (docId) setSourcePaths((m) => new Map(m).set(docId, result.path!));
-          }
-          // activeId 更新是异步的，放到下一帧
-          setTimeout(() => void openIntoEditor(result.name, result.data, result.path ?? undefined), 0);
-        }
-      } catch (err) {
-        console.error('[tauri] 打开文件失败', err);
+      const res = await openPdfViaTauri();
+      if (res) {
+        await openBuffer(res.name, res.data);
+        setFilePath(res.path ?? null);
+        recordRecentFile(res.name, res.path);
+        const r = await pdfEditor.openBytes(res.data, res.name).catch(() => null);
+        setEditDocId(r?.docId ?? null);
       }
-    } else {
-      fileRef.current?.click();
-    }
-  }, [openBuffer, openIntoEditor]);
-
-  const handleFileInput = useCallback(async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const file = files[0];
-    const data = await file.arrayBuffer();
-    await openFiles([file]);
-    setTimeout(() => void openIntoEditor(file.name, data), 0);
-  }, [openFiles, openIntoEditor]);
-
-  // 命令栈订阅（Undo/Redo 状态刷新）
-  const stack = activeId ? getCommandStack(activeId) : null;
-  useEffect(() => {
-    if (!stack) return;
-    return stack.subscribe(() => setStackTick((t) => t + 1));
-  }, [stack]);
-  void stackTick;
-
-  useEffect(() => {
-    const onContentUpdated = (ev: Event) => {
-      const path = (ev as CustomEvent<{ path: string }>).detail?.path;
-      if (!path || !isTauri()) return;
-      void invoke<number[]>('read_pdf_bytes', { path }).then(async (arr) => {
-        const bytes = new Uint8Array(arr).buffer;
-        const name = path.split(/[\\/]/).pop() ?? 'document.pdf';
-        await openBuffer(name, bytes);
-        const newDocId = useDocumentStore.getState().activeId;
-        if (newDocId) setSourcePaths((m) => new Map(m).set(newDocId, path));
-        setFilePath(path);
-      });
-    };
-    window.addEventListener('pdf-content-updated', onContentUpdated);
-    return () => window.removeEventListener('pdf-content-updated', onContentUpdated);
-  }, [openBuffer, setFilePath]);
-
-  const doUndo = useCallback(async () => {
-    if (!stack) return;
-    await stack.undo();
-    bumpRevision();
-  }, [stack, bumpRevision]);
-
-  const doRedo = useCallback(async () => {
-    if (!stack) return;
-    await stack.redo();
-    bumpRevision();
-  }, [stack, bumpRevision]);
-
-  const doRotate = useCallback(async () => {
-    if (!editDocId) return;
-    await pdfEditor.rotatePage(editDocId, currentPage, 90);
-    bumpRevision();
-    // 旋转使缓存位图失效：重建 viewer
-    setJumpToken({ page: currentPage, seq: ++jumpSeq.current });
-  }, [editDocId, currentPage, bumpRevision]);
-
-  const doDeletePage = useCallback(async () => {
-    if (!editDocId || numPages <= 1) return;
-    await pdfEditor.deletePage(editDocId, currentPage);
-    bumpRevision();
-    // 刷新文档页数（重新渲染整个 viewer）
-    window.location.reload();
-  }, [editDocId, currentPage, numPages, bumpRevision]);
-
-  const handleApplyWatermark = useCallback(async (cfg: WatermarkConfig) => {
-    const path = activeId ? sourcePaths.get(activeId) : undefined;
-    if (!path || !isTauri()) return;
-    await invoke('native_add_watermark', {
-      path,
-      text: cfg.text,
-      color: cfg.color,
-      opacity: cfg.opacity,
-      fontSize: cfg.fontSize,
-      fontName: cfg.fontName,
-      density: cfg.density,
-    });
-    window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path } }));
-  }, [activeId, sourcePaths]);
-
-  const doMerge = useCallback(async () => {
-    if (!isTauri()) return;
-    const selected = await invoke<string[]>('pick_multiple_pdfs');
-    if (!selected || selected.length < 2) return;
-    const out = await invoke<string | null>('pick_save_pdf', { defaultName: 'merged.pdf' });
-    if (!out) return;
-    await invoke('native_merge_pdfs', { paths: selected, output: out });
-    alert(`合并成功: ${out}`);
-  }, []);
-
-  const doSplit = useCallback(async () => {
-    const path = activeId ? sourcePaths.get(activeId) : undefined;
-    if (!path || !isTauri()) return;
-    const range = window.prompt(`请输入拆分页码范围 (1-${numPages})，如 1-2：`, `1-${Math.min(2, numPages)}`);
-    if (!range) return;
-    const [s, e] = range.split('-').map((n) => parseInt(n.trim(), 10));
-    if (!s || !e || s > e) return;
-    const out = await invoke<string | null>('pick_save_pdf', { defaultName: `split_${s}_${e}.pdf` });
-    if (!out) return;
-    await invoke('native_split_pdf', { path, startPage: s, endPage: e, output: out });
-    alert(`拆分成功: ${out}`);
-  }, [activeId, sourcePaths, numPages]);
-
-  const doFillForm = useCallback(async () => {
-    const path = activeId ? sourcePaths.get(activeId) : undefined;
-    if (!path || !isTauri()) return;
-    const jsonStr = await invoke<string>('native_get_form_fields', { path });
-    const fields = JSON.parse(jsonStr) as { page: number; name: string; value: string }[];
-    if (fields.length === 0) {
-      alert('当前 PDF 不包含 AcroForm 交互式表单字段');
       return;
     }
-    const summary = fields.map((f, i) => `${i + 1}. [P${f.page}] ${f.name} = "${f.value}"`).join('\n');
-    const idxStr = window.prompt(`检测到以下表单字段，输入要修改的序号：\n${summary}`, '1');
-    const idx = idxStr ? parseInt(idxStr, 10) - 1 : -1;
-    if (idx < 0 || idx >= fields.length) return;
-    const target = fields[idx];
-    const newVal = window.prompt(`输入字段 "${target.name}" 的新值：`, target.value);
-    if (newVal === null) return;
-    await invoke('native_set_form_field', { path, page: target.page, name: target.name, value: newVal });
-    window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path } }));
-  }, [activeId, sourcePaths]);
+    fileInputRef.current?.click();
+  }, [openBuffer, recordRecentFile, setEditDocId, setFilePath]);
 
-  const doSave = useCallback(async () => {
-    setSaving(true);
+  const handleOpenRecent = async (entry: RecentFileEntry) => {
+    if (!isTauri()) return;
     try {
-      const sourcePath = activeId ? sourcePaths.get(activeId) : undefined;
-      const fallbackPath = `Downloads/${session?.name ?? 'document.pdf'}`;
-
-      // Tauri 环境：优先原生增量保存（保留数字签名，<50ms）
-      if (isTauri() && sourcePath && stack) {
-        try {
-          const result = await saveIncrementalViaTauri(
-            sourcePath,
-            fallbackPath,
-            stack.exportCommands(),
-          );
-          if (result) {
-            console.info(`[save] 原生增量保存成功 engine=${result.engine} -> ${result.path}`);
-            return;
-          }
-        } catch (e) {
-          console.warn('[save] 原生增量保存失败，降级到 sidecar', e);
-        }
+      const res = await openPdfByPathViaTauri(entry.path);
+      if (res) {
+        await openBuffer(res.name, res.data);
+        setFilePath(res.path ?? null);
+        recordRecentFile(res.name, res.path);
+        const r = await pdfEditor.openBytes(res.data, res.name).catch(() => null);
+        setEditDocId(r?.docId ?? null);
       }
-
-      // 降级：sidecar 全量保存
-      if (!editDocId) throw new Error('编辑后端未就绪');
-      await pdfEditor.save(editDocId, fallbackPath);
     } catch (e) {
-      console.error('[save] 失败', e);
-      alert(`保存失败: ${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setSaving(false);
+      pushToast(`打开最近文件失败: ${String(e)}`, 'error');
     }
-  }, [editDocId, activeId, sourcePaths, session, stack]);
+  };
 
-  // Ctrl+Z / Ctrl+Y 快捷键
+  const handleSave = useCallback(async () => {
+    if (!active) return;
+    const editId = useAnnotationStore.getState().editDocId;
+    if (isTauri() && filePath) {
+      try {
+        const out = await invoke<string | null>('pick_save_pdf');
+        if (!out) return;
+        const cmds = getCommandStack(active.docId).exportCommands();
+        await saveIncrementalViaTauri(filePath, out, cmds);
+        pushToast(`已增量保存至 ${out}`, 'success');
+      } catch (e) {
+        pushToast(`保存失败: ${String(e)}`, 'error');
+      }
+      return;
+    }
+    if (editId) {
+      const res = await pdfEditor.save(editId, `./${active.name.replace(/\.pdf$/i, '')}-edited.pdf`);
+      pushToast(`已保存至 ${res.path}`, 'success');
+    }
+  }, [active, filePath, pushToast]);
+
+  const handleUndo = useCallback(async () => {
+    if (!active) return;
+    const stack = getCommandStack(active.docId);
+    if (!stack.state.canUndo) return;
+    await stack.undo();
+    bumpRevision();
+    pushToast('已撤销上一步操作', 'info');
+  }, [active, bumpRevision, pushToast]);
+
+  const handleRedo = useCallback(async () => {
+    if (!active) return;
+    const stack = getCommandStack(active.docId);
+    if (!stack.state.canRedo) return;
+    await stack.redo();
+    bumpRevision();
+    pushToast('已重做操作', 'info');
+  }, [active, bumpRevision, pushToast]);
+
+  const handleJump = (page: number) => {
+    if (!active) return;
+    setCurrentPage(active.docId, page);
+    setJumpTo(page);
+    setTimeout(() => setJumpTo(null), 100);
+  };
+
+  const handleRotatePage = async (deltaDeg: number) => {
+    if (!active || !isTauri() || !filePath) {
+      pushToast('请先在桌面端打开本地 PDF 文件', 'info');
+      return;
+    }
+    try {
+      await invoke('native_rotate_page', { path: filePath, page: active.currentPage, deltaDeg });
+      await reloadFromPath(filePath);
+      pushToast(`第 ${active.currentPage} 页已旋转 ${deltaDeg > 0 ? '+' : ''}${deltaDeg}°`, 'success');
+    } catch (e) {
+      pushToast(`旋转页面失败: ${String(e)}`, 'error');
+    }
+  };
+
+  const handleInsertBlankPage = async () => {
+    if (!active || !isTauri() || !filePath) {
+      pushToast('请先在桌面端打开本地 PDF 文件', 'info');
+      return;
+    }
+    try {
+      await invoke('native_insert_blank_page', {
+        path: filePath,
+        page: active.currentPage + 1,
+        width: 595,
+        height: 842,
+      });
+      await reloadFromPath(filePath);
+      pushToast(`已在第 ${active.currentPage} 页后插入 A4 空白页`, 'success');
+    } catch (e) {
+      pushToast(`插入空白页失败: ${String(e)}`, 'error');
+    }
+  };
+
+  const handleDeletePage = async () => {
+    if (!active || !isTauri() || !filePath) {
+      pushToast('请先在桌面端打开本地 PDF 文件', 'info');
+      return;
+    }
+    if (active.numPages <= 1) {
+      pushToast('文档仅剩 1 页，无法删除', 'error');
+      return;
+    }
+    try {
+      await invoke('native_delete_page', { path: filePath, page: active.currentPage });
+      await reloadFromPath(filePath);
+      pushToast(`已删除第 ${active.currentPage} 页`, 'success');
+    } catch (e) {
+      pushToast(`删除页面失败: ${String(e)}`, 'error');
+    }
+  };
+
+  const handleMergePdfs = async () => {
+    if (!isTauri()) {
+      pushToast('合并 PDF 需要在桌面端运行', 'info');
+      return;
+    }
+    try {
+      const paths = await invoke<string[] | null>('pick_multiple_pdfs');
+      if (!paths || paths.length < 2) {
+        if (paths) pushToast('请至少选择 2 个 PDF 文件进行合并', 'info');
+        return;
+      }
+      const out = await invoke<string | null>('pick_save_pdf');
+      if (!out) return;
+      await invoke('native_merge_pdfs', { paths, output: out });
+      pushToast(`已合并 ${paths.length} 个 PDF 至 ${out}`, 'success');
+    } catch (e) {
+      pushToast(`合并失败: ${String(e)}`, 'error');
+    }
+  };
+
+  const handleApplyWatermark = async (cfg: WatermarkConfig) => {
+    if (!isTauri() || !filePath) {
+      pushToast('请先打开本地 PDF 文件', 'info');
+      return;
+    }
+    try {
+      await invoke('native_add_watermark', {
+        path: filePath,
+        text: cfg.text,
+        color: cfg.color,
+        opacity: cfg.opacity,
+        fontSize: cfg.fontSize,
+        fontName: cfg.fontName,
+        density: cfg.density,
+      });
+      await reloadFromPath(filePath);
+      pushToast(`已向全文档添加水印 "${cfg.text}"`, 'success');
+    } catch (e) {
+      pushToast(`添加水印失败: ${String(e)}`, 'error');
+    }
+  };
+
+  const handleExportPng = async () => {
+    if (!active) return;
+    try {
+      const { pngBase64 } = await backend.renderHiResPngBase64(active.docId, active.currentPage, 2.0);
+      if (isTauri()) {
+        const folder = await invoke<string | null>('pick_folder');
+        if (!folder) return;
+        const baseName = active.name.replace(/\.pdf$/i, '');
+        const sep = folder.includes('\\') ? '\\' : '/';
+        const outPath = `${folder}${sep}${baseName}-page-${active.currentPage}.png`;
+        await invoke('native_save_png_bytes', { outputPath: outPath, pngBase64 });
+        pushToast(`已导出高清 PNG 至 ${outPath}`, 'success');
+      } else {
+        const a = document.createElement('a');
+        a.href = `data:image/png;base64,${pngBase64}`;
+        a.download = `${active.name.replace(/\.pdf$/i, '')}-page-${active.currentPage}.png`;
+        a.click();
+        pushToast('已导出当前页 PNG', 'success');
+      }
+    } catch (e) {
+      pushToast(`导出 PNG 失败: ${String(e)}`, 'error');
+    }
+  };
+
+  const handleRunPageOcr = async () => {
+    if (!active || !isTauri()) {
+      pushToast('AI OCR 识别需要在桌面端执行', 'info');
+      return;
+    }
+    pushToast(`正在对第 ${active.currentPage} 页执行离线 AI OCR 识别...`, 'info');
+    try {
+      const { pngBase64 } = await backend.renderHiResPngBase64(active.docId, active.currentPage, 2.0);
+      const boxes = await invoke<{ text: string }[]>('native_ocr_png', { pngBase64 });
+      const text = boxes.map((b) => b.text).join('\n');
+      if (text.trim()) {
+        await navigator.clipboard?.writeText(text).catch(() => {});
+        pushToast(`OCR 识别完成：共 ${boxes.length} 行文本（已复制到剪贴板）`, 'success');
+      } else {
+        pushToast('当前页未检测到可读文字', 'info');
+      }
+    } catch (e) {
+      pushToast(`OCR 识别失败: ${String(e)}`, 'error');
+    }
+  };
+
+  // 全局快捷键：Ctrl+O / Ctrl+S / Ctrl+F / Ctrl+Z / Ctrl+Y / Escape
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); void doUndo(); }
-      else if (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey)) {
-        e.preventDefault(); void doRedo();
-      } else if (e.key.toLowerCase() === 's') { e.preventDefault(); void doSave(); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        void handleOpen();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSave();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setSidebar('search');
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        void handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
+        e.preventDefault();
+        void handleRedo();
+      } else if (e.key === 'Escape') {
+        setTool('select');
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [doUndo, doRedo, doSave]);
+  }, [handleOpen, handleSave, handleUndo, handleRedo, setSidebar, setTool]);
 
-  const stackState = stack?.state;
+  const stack = active ? getCommandStack(active.docId) : null;
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDraggingFile(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+        setDraggingFile(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDraggingFile(false);
+        const files = Array.from(e.dataTransfer.files).filter((f) =>
+          f.name.toLowerCase().endsWith('.pdf'),
+        );
+        if (files.length > 0) {
+          void openFiles(files);
+          pushToast(`正在打开 ${files.length} 个 PDF 文件`, 'info');
+        }
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="application/pdf"
+        multiple
+        hidden
+        onChange={async (e) => {
+          if (e.target.files) {
+            const arr = Array.from(e.target.files);
+            await openFiles(arr);
+            if (arr[0]) {
+              const buf = await arr[0].arrayBuffer();
+              const r = await pdfEditor.openBytes(buf, arr[0].name).catch(() => null);
+              setEditDocId(r?.docId ?? null);
+            }
+          }
+          e.target.value = '';
+        }}
+      />
+
       <header className="app-header">
-        <div className="brand">
-          <span className="brand-mark">PDF</span>
-          <span>PDF Studio</span>
-        </div>
-        <Toolbar
+        <RibbonToolbar
+          hasDoc={!!active}
+          canUndo={!!stack?.state.canUndo}
+          canRedo={!!stack?.state.canRedo}
+          zoom={effectiveScale}
+          fitMode={active?.fitMode ?? 'width'}
+          sidebarOpen={!!sidebar}
+          formPanelOpen={formPanelOpen}
           onOpen={() => void handleOpen()}
-          onJump={jumpTo}
-          currentPage={currentPage}
-          numPages={numPages}
-          zoom={zoom}
+          onSave={() => void handleSave()}
+          onUndo={() => void handleUndo()}
+          onRedo={() => void handleRedo()}
+          onZoomChange={(z) => active && setZoom(active.docId, z)}
+          onFitModeChange={(m) => active && setFitMode(active.docId, m)}
+          onToggleSidebar={() => setSidebar(sidebar ? null : 'thumbnails')}
+          onOpenSearch={() => setSidebar('search')}
+          onToggleFormPanel={() => setFormPanelOpen((v) => !v)}
+          onRotatePage={(deg) => void handleRotatePage(deg)}
+          onInsertBlankPage={() => void handleInsertBlankPage()}
+          onDeletePage={() => void handleDeletePage()}
+          onOpenPageOrganizer={() => setOrganizerOpen(true)}
+          onMergePdfs={() => void handleMergePdfs()}
+          onOpenSplit={() => setSplitOpen(true)}
+          onOpenSignature={() => setSignatureOpen(true)}
+          onOpenWatermark={() => setWatermarkOpen(true)}
+          onOpenEncrypt={() => setEncryptOpen(true)}
+          onExportPng={() => void handleExportPng()}
+          onRunPageOcr={() => void handleRunPageOcr()}
         />
-        <input
-          ref={fileRef}
-          type="file"
-          accept="application/pdf,.pdf"
-          hidden
-          onChange={(e) => { void handleFileInput(e.target.files); e.target.value = ''; }}
-        />
+        <TabBar />
       </header>
 
-      <TabBar />
-
-      {session && (
-        <AnnotToolbar
-          onUndo={() => void doUndo()}
-          onRedo={() => void doRedo()}
-          canUndo={stackState?.canUndo ?? false}
-          canRedo={stackState?.canRedo ?? false}
-          onSave={() => void doSave()}
-          onRotate={() => void doRotate()}
-          onDeletePage={() => void doDeletePage()}
-          onWatermark={() => setWatermarkOpen(true)}
-          onMerge={() => void doMerge()}
-          onSplit={() => void doSplit()}
-          onFillForm={() => void doFillForm()}
-          saving={saving}
-        />
-      )}
-
       <div className="app-body">
-        {error && <div className="error-banner">{error}</div>}
-        {loading && <div className="loading-banner">正在解析文档…</div>}
-        {session ? (
-          <>
-            <Sidebar onJump={jumpTo} />
-            <main className="viewer-area" ref={attachViewport}>
-              <VirtualViewer
-                key={session.docId}
-                docId={session.docId}
-                numPages={numPages}
-                scale={effectiveZoom}
-                scrollTop={session.scrollTop}
-                onScroll={(top) => setScrollTop(session.docId, top)}
-                onCurrentPage={(p) => setCurrentPage(session.docId, p)}
-                jumpToPage={jumpToken?.page ?? null}
-                annotationTool={tool}
-                annotationColor={color}
-                annotationRevision={revision}
-                onAnnotated={bumpRevision}
-              />
-            </main>
-          </>
-        ) : (
-          <div className="empty-state">
-            <div className="empty-icon">◫</div>
-            <h1>打开一份 PDF 开始</h1>
-            <p>Phase 2 · 页面管理与批注</p>
-            <button className="btn primary large" onClick={() => void handleOpen()}>选择 PDF 文件</button>
-            <div className="empty-features">
-              <span>✓ 多标签</span>
-              <span>✓ 瓦片渲染</span>
-              <span>✓ 批注工具</span>
-              <span>✓ 撤销重做</span>
+        <Sidebar onJump={handleJump} />
+
+        <main className="viewer-area" ref={viewerAreaRef}>
+          {error && <div className="error-banner">{error}</div>}
+          {active ? (
+            <VirtualViewer
+              docId={active.docId}
+              numPages={active.numPages}
+              scale={effectiveScale}
+              scrollTop={active.scrollTop}
+              onScroll={(top) => setScrollTop(active.docId, top)}
+              onCurrentPage={(p) => setCurrentPage(active.docId, p)}
+              jumpToPage={jumpTo}
+              annotationTool={tool}
+              annotationColor={color}
+              annotationRevision={revision}
+              onAnnotated={bumpRevision}
+            />
+          ) : (
+            <div className="empty-state">
+              <div className="welcome-card">
+                <div className="welcome-hero">
+                  <div className="welcome-logo">PDF</div>
+                  <div>
+                    <h1>PDF Studio Pro</h1>
+                    <p>工业级原生跨平台 PDF 阅读、编辑、OCR、签名与安全加密套件</p>
+                  </div>
+                </div>
+
+                <div className="welcome-actions">
+                  <button
+                    className="welcome-action-btn primary"
+                    onClick={() => void handleOpen()}
+                    disabled={loading}
+                  >
+                    <IconFolderOpen size={20} />
+                    <div>
+                      <strong>{loading ? '正在加载文档…' : '打开本地 PDF'}</strong>
+                      <div style={{ fontSize: 11, opacity: 0.85 }}>支持多标签页与超大文档瓦片渲染</div>
+                    </div>
+                  </button>
+
+                  <button className="welcome-action-btn" onClick={() => void handleMergePdfs()}>
+                    <IconLayers size={20} />
+                    <div>
+                      <strong>合并多个 PDF</strong>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>无损合并多份文档为一个 PDF</div>
+                    </div>
+                  </button>
+                </div>
+
+                {recentFiles.length > 0 && (
+                  <div className="welcome-recent">
+                    <h4>最近打开的文档</h4>
+                    <div className="recent-list">
+                      {recentFiles.map((rf) => (
+                        <button
+                          key={rf.path}
+                          className="recent-item"
+                          onClick={() => void handleOpenRecent(rf)}
+                        >
+                          <span className="recent-name">{rf.name}</span>
+                          <span className="recent-path" title={rf.path}>{rf.path}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="drop-hint">提示：也可以直接将本地 `.pdf` 文件拖放到窗口任意位置打开</div>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </main>
+
+        <FormPanel
+          open={formPanelOpen}
+          filePath={filePath}
+          onClose={() => setFormPanelOpen(false)}
+          onReloadNeeded={() => (filePath ? reloadFromPath(filePath) : Promise.resolve())}
+          onToast={pushToast}
+        />
       </div>
+
+      <StatusBar
+        hasDoc={!!active}
+        filePath={filePath}
+        currentPage={active?.currentPage ?? 0}
+        numPages={active?.numPages ?? 0}
+        zoom={effectiveScale}
+        fitMode={active?.fitMode ?? 'width'}
+        toolLabel={TOOL_LABELS[tool] ?? tool}
+        onJump={handleJump}
+        onZoomChange={(z) => active && setZoom(active.docId, z)}
+        onFitModeChange={(m) => active && setFitMode(active.docId, m)}
+      />
+
       <WatermarkModal
         open={watermarkOpen}
         onClose={() => setWatermarkOpen(false)}
         onApply={handleApplyWatermark}
       />
+
+      <SignatureModal
+        open={signatureOpen}
+        onClose={() => setSignatureOpen(false)}
+        onConfirmPng={(b64) => {
+          setPendingSignaturePng(b64);
+          setTool('signature');
+          pushToast('签名已准备就绪，请在 PDF 页面任意位置单击放置', 'info');
+        }}
+      />
+
+      <PageOrganizerModal
+        open={organizerOpen}
+        docId={active?.docId ?? null}
+        numPages={active?.numPages ?? 0}
+        filePath={filePath}
+        onClose={() => setOrganizerOpen(false)}
+        onReloadNeeded={() => (filePath ? reloadFromPath(filePath) : Promise.resolve())}
+        onToast={pushToast}
+      />
+
+      <EncryptModal
+        open={encryptOpen}
+        filePath={filePath}
+        onClose={() => setEncryptOpen(false)}
+        onToast={pushToast}
+      />
+
+      <SplitModal
+        open={splitOpen}
+        filePath={filePath}
+        numPages={active?.numPages ?? 0}
+        currentPage={active?.currentPage ?? 1}
+        onClose={() => setSplitOpen(false)}
+        onToast={pushToast}
+      />
+
+      {draggingFile && (
+        <div className="drag-overlay">
+          <div className="drag-overlay-card">释放鼠标即可打开 PDF 文档</div>
+        </div>
+      )}
+
+      <div className="toast-stack">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast-item ${t.type}`}>
+            {t.message}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
+
+export default App;

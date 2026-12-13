@@ -240,6 +240,37 @@ char* pdf_get_form_fields_json(pdf_document_t* doc);
 /** 设置表单字段值（写入 Widget Annotation /V） */
 int pdf_set_form_field_value(pdf_document_t* doc, int page_index, const char* field_name, const char* utf8_value);
 
+/** 在指定位置插入 RGBA 图像（用于插图片与手写签名印章） */
+int pdf_insert_image_rgba(
+    pdf_document_t* doc,
+    int page_index,
+    float x,
+    float y,
+    float w,
+    float h,
+    const uint8_t* rgba,
+    int img_w,
+    int img_h
+);
+
+/** 密文涂黑：永久移除矩形区域内的文本/图像对象并覆盖不可逆黑框 */
+int pdf_redact_rect(pdf_document_t* doc, int page_index, float x, float y, float w, float h);
+
+/** 原生旋转指定页（delta_deg 为 90 的倍数） */
+int pdf_rotate_page_native(pdf_document_t* doc, int page_index, int delta_deg);
+
+/** 原生删除指定页 */
+int pdf_delete_page_native(pdf_document_t* doc, int page_index);
+
+/** 原生插入空白页（page_index 为 0-based 插入位置） */
+int pdf_insert_blank_page_native(pdf_document_t* doc, int page_index, float width, float height);
+
+/** 原生重排页面顺序（order_csv 为 1-based 页码列表，如 "3,1,2"） */
+int pdf_reorder_pages_native(const char* input_path, const char* order_csv, const char* output_path);
+
+/** AES-256 加密保存 PDF（桌面端使用 QPDF R=6） */
+int pdf_encrypt_save(const char* input_path, const char* output_path, const char* user_pw, const char* owner_pw);
+
 #ifdef __cplusplus
 }
 #endif

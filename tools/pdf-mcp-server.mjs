@@ -50,6 +50,7 @@ const TOOLS = [
         fontSize: { type: 'number', default: 36 },
         fontName: { type: 'string', default: 'simhei' },
         density: { type: 'integer', default: 1 },
+        color: { type: 'string', default: '#b41e1e' },
       },
       required: ['path', 'text'],
     },
@@ -107,6 +108,74 @@ const TOOLS = [
       required: ['path', 'page', 'name', 'value'],
     },
   },
+  {
+    name: 'pdf_extract_text',
+    description: 'Extract native text objects with bounding boxes on a PDF page (1-based)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        page: { type: 'integer' },
+      },
+      required: ['path', 'page'],
+    },
+  },
+  {
+    name: 'pdf_redact',
+    description: 'Permanently redact (black out and strip underlying objects) a rectangular region on a PDF page (1-based)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        page: { type: 'integer' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        w: { type: 'number' },
+        h: { type: 'number' },
+      },
+      required: ['path', 'page', 'x', 'y', 'w', 'h'],
+    },
+  },
+  {
+    name: 'pdf_rotate',
+    description: 'Rotate a PDF page (1-based) by delta degrees (e.g. 90, -90, 180)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        page: { type: 'integer' },
+        deltaDeg: { type: 'integer' },
+      },
+      required: ['path', 'page', 'deltaDeg'],
+    },
+  },
+  {
+    name: 'pdf_reorder',
+    description: 'Reorder pages of a PDF according to comma-separated 1-based page numbers',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        orderCsv: { type: 'string' },
+        output: { type: 'string' },
+      },
+      required: ['path', 'orderCsv', 'output'],
+    },
+  },
+  {
+    name: 'pdf_encrypt',
+    description: 'Encrypt a PDF with AES-256 (R6) user and owner passwords',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        output: { type: 'string' },
+        userPw: { type: 'string' },
+        ownerPw: { type: 'string' },
+      },
+      required: ['path', 'output', 'userPw', 'ownerPw'],
+    },
+  },
 ];
 
 function runCli(args) {
@@ -130,6 +199,7 @@ function handleCall(name, args) {
         String(args.fontSize ?? 36),
         String(args.fontName ?? 'simhei'),
         String(args.density ?? 1),
+        String(args.color ?? '#b41e1e'),
       ]);
       return { ok: true, path: args.path };
     case 'pdf_sign':
@@ -143,6 +213,20 @@ function handleCall(name, args) {
     case 'pdf_set_form':
       runCli(['set_form', args.path, String(args.page), args.name, args.value]);
       return { ok: true, name: args.name, value: args.value };
+    case 'pdf_extract_text':
+      return JSON.parse(runCli(['extract_text', args.path, String(args.page)]) || '[]');
+    case 'pdf_redact':
+      runCli(['redact', args.path, String(args.page), String(args.x), String(args.y), String(args.w), String(args.h)]);
+      return { ok: true, path: args.path };
+    case 'pdf_rotate':
+      runCli(['rotate', args.path, String(args.page), String(args.deltaDeg)]);
+      return { ok: true, path: args.path };
+    case 'pdf_reorder':
+      runCli(['reorder', args.path, args.orderCsv, args.output]);
+      return { ok: true, output: args.output };
+    case 'pdf_encrypt':
+      runCli(['encrypt', args.path, args.output, args.userPw, args.ownerPw]);
+      return { ok: true, output: args.output };
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -165,7 +249,7 @@ rl.on('line', (line) => {
       result = {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'pdf-studio-mcp', version: '0.1.0' },
+        serverInfo: { name: 'pdf-studio-mcp', version: '0.2.0' },
       };
     } else if (method === 'tools/list') {
       result = { tools: TOOLS };

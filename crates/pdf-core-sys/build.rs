@@ -72,6 +72,11 @@ fn main() {
                 println!("cargo:rustc-link-search=native={}", pdfium_lib.canonicalize().unwrap().display());
                 println!("cargo:rustc-link-lib=dylib=pdfium");
             }
+            let qpdf_lib = PathBuf::from("../../third_party/qpdf/qpdf-12.4.3-msvc64/lib");
+            if qpdf_lib.exists() {
+                println!("cargo:rustc-link-search=native={}", qpdf_lib.canonicalize().unwrap().display());
+                println!("cargo:rustc-link-lib=dylib=qpdf");
+            }
         }
     }
 }

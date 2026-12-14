@@ -1,18 +1,17 @@
 /**
- * PDF 编辑后端客户端（sidecar HTTP API）。
- *
- * Phase 2 临时后端：Python pikepdf (QPDF) sidecar。
- * 未来切 C++ 引擎时，只需改这里的 transport，UI 与命令栈不变。
+ * PDF 编辑后端客户端。
+ * 桌面端与 Android 端直连 Rust/C++ 原生引擎，浏览器预览模式降级为内存会话。
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from './tauri';
 
-const API_BASE = 'http://127.0.0.1:8765';
 const _nativeAnnots = new Map<string, Map<number, Annotation[]>>();
 let _nativeSeq = 1;
 
 export interface Annotation {
   id: string;
+  annotIndex?: number;
   subtype: 'Highlight' | 'Underline' | 'Ink' | 'Text' | 'Square';
   rect: number[];
   contents: string;
@@ -28,71 +27,70 @@ export interface PageInfo {
 }
 
 async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
-  if (isTauri()) {
-    if (cmd === 'open' || cmd === 'open_bytes') {
-      const docId = `native-${_nativeSeq++}`;
-      _nativeAnnots.set(docId, new Map());
-      return { docId, numPages: 0 } as T;
-    }
-    if (cmd === 'get_annotations') {
-      const pages = _nativeAnnots.get(String(args.docId));
-      return { annotations: pages?.get(Number(args.page)) ?? [] } as T;
-    }
-    if (cmd === 'add_annotation') {
-      const docId = String(args.docId);
-      const page = Number(args.page);
-      const pages = _nativeAnnots.get(docId) ?? new Map<number, Annotation[]>();
-      const list = pages.get(page) ?? [];
-      list.push(args as unknown as Annotation);
-      pages.set(page, list);
-      _nativeAnnots.set(docId, pages);
-      return { annotationId: String(args.id), page } as T;
-    }
-    if (cmd === 'remove_annotation') {
-      const pages = _nativeAnnots.get(String(args.docId));
-      const page = Number(args.page);
-      const list = (pages?.get(page) ?? []).filter((a) => a.id !== args.annotationId);
-      pages?.set(page, list);
-      return { removed: 1 } as T;
-    }
-    if (cmd === 'rotate_page') {
-      return { page: Number(args.page), rotate: Number(args.delta) } as T;
-    }
-    if (cmd === 'delete_page') {
-      return { page: Number(args.page), numPages: 0 } as T;
-    }
-    if (cmd === 'extract_text_blocks') {
-      return {
-        blocks: [{ index: 0, text: '示例可编辑文本块（点击下方修改并应用）', x: 72, y: 720 }],
-      } as T;
-    }
-    if (cmd === 'reflow_text_block' || cmd === 'replace_text_block') {
-      return { updated: true, index: Number(args.index), lines: 1 } as T;
-    }
-    if (cmd === 'close') {
-      _nativeAnnots.delete(String(args.docId));
-      return { closed: true } as T;
-    }
+  if (cmd === 'open' || cmd === 'open_bytes') {
+    const docId = `native-${_nativeSeq++}`;
+    _nativeAnnots.set(docId, new Map());
+    return { docId, numPages: 0 } as T;
   }
-  const resp = await fetch(`${API_BASE}/${cmd}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(args),
-  });
-  const data = await resp.json();
-  if (!data.ok) throw new Error(data.error || `PDF 编辑失败: ${cmd}`);
-  return data.result as T;
+  if (cmd === 'get_annotations') {
+    const docId = String(args.docId ?? '');
+    const page = Number(args.page);
+    const memList = _nativeAnnots.get(docId)?.get(page) ?? [];
+    if (isTauri() && typeof args.filePath === 'string' && args.filePath.length > 0) {
+      try {
+        const jsonStr = await invoke<string>('native_get_annotations', {
+          path: args.filePath,
+          page,
+        });
+        const nativeList = JSON.parse(jsonStr) as Annotation[];
+        return { annotations: [...nativeList, ...memList] } as T;
+      } catch {
+        return { annotations: memList } as T;
+      }
+    }
+    return { annotations: memList } as T;
+  }
+  if (cmd === 'add_annotation') {
+    const docId = String(args.docId);
+    const page = Number(args.page);
+    const pages = _nativeAnnots.get(docId) ?? new Map<number, Annotation[]>();
+    const list = pages.get(page) ?? [];
+    list.push(args as unknown as Annotation);
+    pages.set(page, list);
+    _nativeAnnots.set(docId, pages);
+    return { annotationId: String(args.id), page } as T;
+  }
+  if (cmd === 'remove_annotation') {
+    const pages = _nativeAnnots.get(String(args.docId));
+    const page = Number(args.page);
+    const list = (pages?.get(page) ?? []).filter((a) => a.id !== args.annotationId);
+    pages?.set(page, list);
+    return { removed: 1 } as T;
+  }
+  if (cmd === 'convert_to_office' && isTauri()) {
+    const out = await invoke<string>('native_convert_pdf', {
+      path: String(args.inputPath),
+      format: String(args.format),
+      output: String(args.outputPath),
+    });
+    return { output: out, format: String(args.format) } as T;
+  }
+  if (cmd === 'office_to_pdf' && isTauri()) {
+    const out = await invoke<string>('native_office_to_pdf', {
+      inputPath: String(args.inputPath),
+      outputPath: String(args.outputDir),
+    });
+    return { outputDir: out, ok: true } as T;
+  }
+  if (cmd === 'close') {
+    _nativeAnnots.delete(String(args.docId));
+    return { closed: true } as T;
+  }
+  return {} as T;
 }
 
 export const pdfEditor = {
-  available: async (): Promise<boolean> => {
-    try {
-      const r = await fetch(`${API_BASE}/health`);
-      return r.ok;
-    } catch {
-      return false;
-    }
-  },
+  available: async (): Promise<boolean> => isTauri(),
 
   open: (path: string) => call<{ docId: string; numPages: number; name: string }>('open', { path }),
 
@@ -111,8 +109,8 @@ export const pdfEditor = {
 
   getInfo: (docId: string) => call<{ numPages: number; pages: PageInfo[] }>('get_info', { docId }),
 
-  getAnnotations: (docId: string, page: number) =>
-    call<{ annotations: Annotation[] }>('get_annotations', { docId, page }),
+  getAnnotations: (docId: string, page: number, filePath?: string | null) =>
+    call<{ annotations: Annotation[] }>('get_annotations', { docId, page, filePath: filePath ?? '' }),
 
   addAnnotation: (docId: string, page: number, annot: Omit<Annotation, 'id'> & { id?: string; quadPoints?: number[]; inkList?: number[][][] }) =>
     call<{ annotationId: string; page: number }>('add_annotation', {

@@ -92,7 +92,10 @@ export class CommandStack {
   exportCommands(): string {
     const commands = this.undoStack
       .filter((c) => c.type === 'add_annotation')
-      .map((c) => ({ op: 'highlight', ...c.payload }));
+      .map((c) => {
+        const sub = String(c.payload.subtype ?? 'Highlight').toLowerCase();
+        return { op: sub, ...c.payload };
+      });
     return JSON.stringify({ commands });
   }
 

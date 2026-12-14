@@ -43,6 +43,7 @@ export function AnnotationLayer({
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [draft, setDraft] = useState<{ kind: string; rect?: number[]; points?: Point[] } | null>(null);
   const [pendingNote, setPendingNote] = useState<{ x: number; y: number; text: string } | null>(null);
+  const [editingNote, setEditingNote] = useState<{ id: string; annotIndex?: number; x: number; y: number; text: string } | null>(null);
   const drawing = useRef(false);
   const start = useRef<Point>({ x: 0, y: 0 });
   const svgRef = useRef<SVGSVGElement>(null);
@@ -51,14 +52,14 @@ export function AnnotationLayer({
   const h = pageSize.height * scale;
 
   const loadAnnotations = useCallback(async () => {
-    if (!editDocId) return;
+    if (!editDocId && !filePath) return;
     try {
-      const r = await pdfEditor.getAnnotations(editDocId, pageNumber);
+      const r = await pdfEditor.getAnnotations(editDocId ?? 'native', pageNumber, filePath);
       setAnnotations(r.annotations);
     } catch (e) {
       console.error('[AnnotationLayer] 加载批注失败', e);
     }
-  }, [editDocId, pageNumber]);
+  }, [editDocId, filePath, pageNumber]);
 
   useEffect(() => { void loadAnnotations(); }, [loadAnnotations, revision]);
 
@@ -144,7 +145,7 @@ export function AnnotationLayer({
   const imgInputRef = useRef<HTMLInputElement | null>(null);
   const pendingImgPos = useRef<{ x: number; y: number } | null>(null);
 
-  const toSvg = (e: React.MouseEvent): Point => {
+  const toSvg = (e: { clientX: number; clientY: number }): Point => {
     const rect = svgRef.current!.getBoundingClientRect();
     return {
       x: (e.clientX - rect.left) / scale,
@@ -152,9 +153,12 @@ export function AnnotationLayer({
     };
   };
 
-  const onMouseDown = (e: React.MouseEvent) => {
+  const onPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (tool === 'select' || tool === 'hand') return;
     e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch { /* ignore */ }
     const p = toSvg(e);
     if (tool === 'editText') {
       return;
@@ -218,7 +222,7 @@ export function AnnotationLayer({
     else setDraft({ kind: tool, rect: [p.x, p.y, p.x, p.y] });
   };
 
-  const onMouseMove = (e: React.MouseEvent) => {
+  const onPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (!drawing.current) return;
     const p = toSvg(e);
     if (tool === 'ink') {
@@ -348,8 +352,32 @@ export function AnnotationLayer({
     }
     if (a.subtype === 'Text') {
       return (
-        <g key={a.id}>
-          <rect x={sx} y={sy} width={Math.max(sw, 16)} height={Math.max(sh, 16)} fill="rgba(255,210,0,0.7)" stroke="#b8860b" strokeWidth={1} />
+        <g
+          key={a.id}
+          style={{ pointerEvents: 'all', cursor: 'pointer' }}
+          onPointerDown={(ev) => ev.stopPropagation()}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            setEditingNote({
+              id: a.id,
+              annotIndex: a.annotIndex,
+              x: x1,
+              y: pageSize.height - y2,
+              text: a.contents ?? '',
+            });
+          }}
+        >
+          <rect
+            x={sx}
+            y={sy}
+            width={Math.max(sw, 18)}
+            height={Math.max(sh, 18)}
+            rx={3}
+            fill="rgba(255,210,0,0.85)"
+            stroke="#b45309"
+            strokeWidth={1.2}
+          />
+          <text x={sx + 4} y={sy + 13} fontSize={11} fill="#78350f">注</text>
           {a.contents && <title>{a.contents}</title>}
         </g>
       );
@@ -514,10 +542,11 @@ export function AnnotationLayer({
           position: 'absolute', top: 0, left: 0,
           cursor: tool === 'select' ? 'default' : tool === 'hand' ? 'grab' : tool === 'editText' ? 'text' : 'crosshair',
           pointerEvents: tool === 'select' || tool === 'hand' ? 'none' : 'all',
+          touchAction: tool === 'select' || tool === 'hand' ? 'pan-x pan-y' : 'none',
         }}
-        onMouseDown={onMouseDown}
-        onMouseMove={onMouseMove}
-        onMouseUp={() => void onMouseUp()}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={() => void onMouseUp()}
         onClick={(e) => {
           if (tool !== 'editText') return;
           e.stopPropagation();
@@ -610,6 +639,63 @@ export function AnnotationLayer({
         />
       )}
     </svg>
+    {editingNote && (
+      <div
+        className="floating-note-popover"
+        style={{
+          position: 'absolute',
+          left: Math.min(Math.max(8, editingNote.x * scale), Math.max(8, w - 240)),
+          top: Math.min(Math.max(8, editingNote.y * scale + 20), Math.max(8, h - 120)),
+          zIndex: 46,
+          pointerEvents: 'all',
+        }}
+        onPointerDown={(ev) => ev.stopPropagation()}
+      >
+        <textarea
+          autoFocus
+          rows={3}
+          className="text-input"
+          style={{ height: 'auto', padding: '6px 8px', resize: 'vertical' }}
+          placeholder="便签内容"
+          value={editingNote.text}
+          onChange={(e) => setEditingNote({ ...editingNote, text: e.target.value })}
+        />
+        <div className="floating-note-actions">
+          {editingNote.annotIndex != null && isTauri() && filePath && (
+            <button
+              className="btn btn-sm"
+              style={{ marginRight: 'auto', color: 'var(--danger)' }}
+              onClick={async () => {
+                const idx = editingNote.annotIndex!;
+                setEditingNote(null);
+                await invoke('native_remove_annot', { path: filePath, page: pageNumber, annotIndex: idx });
+                window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
+                onMutated();
+              }}
+            >
+              删除
+            </button>
+          )}
+          <button className="btn btn-sm" onClick={() => setEditingNote(null)}>关闭</button>
+          <button
+            className="btn btn-sm btn-primary"
+            onClick={async () => {
+              const txt = editingNote.text.trim();
+              const idx = editingNote.annotIndex;
+              setEditingNote(null);
+              if (idx != null && isTauri() && filePath) {
+                await invoke('native_update_comment', { path: filePath, page: pageNumber, annotIndex: idx, text: txt });
+                window.dispatchEvent(new CustomEvent('pdf-content-updated', { detail: { path: filePath } }));
+                window.dispatchEvent(new CustomEvent('app-toast', { detail: { message: '已更新便签内容', type: 'success' } }));
+                onMutated();
+              }
+            }}
+          >
+            保存
+          </button>
+        </div>
+      </div>
+    )}
     {pendingNote && (
       <div
         className="floating-note-popover"

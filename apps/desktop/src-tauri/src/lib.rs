@@ -9,6 +9,7 @@
 //! Phase 1 渲染后端是 PDF.js（前端），Rust 宿主只负责文件 I/O 与窗口。
 //! 未来 NativeBackend 接入时，这里的命令会转发到 C ABI pdf-engine。
 
+mod converter;
 mod engine;
 mod ocr;
 
@@ -468,6 +469,62 @@ fn native_ocr_png(png_base64: String) -> Result<Vec<ocr::OcrLineBox>, String> {
 }
 
 #[tauri::command]
+fn native_get_annotations(path: String, page: i32) -> Result<String, String> {
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let c_json = unsafe { pdf_core_sys::pdf_get_annotations_json(doc.as_ptr(), page - 1) };
+    if c_json.is_null() {
+        return Ok("[]".to_string());
+    }
+    let s = unsafe { std::ffi::CStr::from_ptr(c_json) }.to_string_lossy().into_owned();
+    unsafe { pdf_core_sys::pdf_free_string(c_json) };
+    Ok(s)
+}
+
+#[tauri::command]
+fn native_update_comment(path: String, page: i32, annot_index: i32, text: String) -> Result<(), String> {
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let c_text = std::ffi::CString::new(text).map_err(|e| e.to_string())?;
+    let rc = unsafe { pdf_core_sys::pdf_update_comment_annot(doc.as_ptr(), page - 1, annot_index, c_text.as_ptr()) };
+    if rc != 0 {
+        return Err(format!("pdf_update_comment_annot failed: {}", rc));
+    }
+    doc.save_incremental(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn native_remove_annot(path: String, page: i32, annot_index: i32) -> Result<(), String> {
+    let doc = engine::NativeDocument::open(std::path::Path::new(&path))?;
+    let rc = unsafe { pdf_core_sys::pdf_remove_annot_at(doc.as_ptr(), page - 1, annot_index) };
+    if rc != 0 {
+        return Err(format!("pdf_remove_annot_at failed: {}", rc));
+    }
+    doc.save_incremental(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn native_convert_pdf(path: String, format: String, output: String) -> Result<String, String> {
+    converter::convert_pdf_to(std::path::Path::new(&path), &format, std::path::Path::new(&output))
+}
+
+#[tauri::command]
+fn native_office_to_pdf(input_path: String, output_path: String) -> Result<String, String> {
+    converter::convert_to_pdf(std::path::Path::new(&input_path), std::path::Path::new(&output_path))
+}
+
+#[tauri::command]
+fn pick_any_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let path = app
+        .dialog()
+        .file()
+        .add_filter("文档文件", &["docx", "md", "txt"])
+        .blocking_pick_file();
+    Ok(path.map(|p| p.to_string()))
+}
+
+#[tauri::command]
 fn read_pdf_bytes(path: String) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("读取 PDF 失败: {}", e))
 }
@@ -477,27 +534,82 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
-        // pdf:// 自定义协议骨架。
-        // Phase 2 接入原生引擎后，按 docId/page/tile/z 路由到 pdf-engine 渲染线程池，
-        // 直接返回 PNG/JPEG 二进制，避免 Base64 33% 膨胀（方案 3.1）。
-        .register_uri_scheme_protocol("pdf", |_app, _request| {
-            #[cfg(debug_assertions)]
-            eprintln!("[pdf://] {}", _request.uri());
+        .register_uri_scheme_protocol("pdf", |ctx, request| {
+            use tauri::Manager;
+            let uri_path = request.uri().path().trim_start_matches('/').to_string();
+            let segs: Vec<&str> = uri_path.split('/').filter(|s| !s.is_empty()).collect();
+
+            if segs.first().copied() == Some("health") {
+                return tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(br#"{"ok":true,"engine":"pdfium-native"}"#.to_vec())
+                    .expect("构造响应失败");
+            }
+
+            // 支持 pdf://localhost/tile/{docId}/{page}/{scale}/{dpr}/{tileSize}/{tileX}/{tileY}
+            // 以及 pdf://localhost/page/{docId}/{page}/{scale}/{dpr}
+            let parsed = match segs.as_slice() {
+                ["tile", doc_id, page, scale, dpr, tile_size, tile_x, tile_y] => Some((
+                    *doc_id,
+                    page.parse::<i32>().unwrap_or(1),
+                    scale.parse::<f64>().unwrap_or(1.0),
+                    dpr.parse::<f64>().unwrap_or(1.0),
+                    tile_size.parse::<i32>().unwrap_or(512),
+                    tile_x.parse::<i32>().unwrap_or(0),
+                    tile_y.parse::<i32>().unwrap_or(0),
+                )),
+                ["page", doc_id, page, scale, dpr] => Some((
+                    *doc_id,
+                    page.parse::<i32>().unwrap_or(1),
+                    scale.parse::<f64>().unwrap_or(1.0),
+                    dpr.parse::<f64>().unwrap_or(1.0),
+                    0,
+                    0,
+                    0,
+                )),
+                _ => None,
+            };
+
+            if let Some((doc_id, page, scale, dpr, tile_size, tile_x, tile_y)) = parsed {
+                let state = ctx.app_handle().state::<AppState>();
+                let maybe_bytes = state
+                    .documents
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(doc_id).cloned());
+                if let Some(bytes) = maybe_bytes {
+                    if let Ok(doc) = engine::NativeDocument::open_memory(&bytes) {
+                        if let Ok(png) = doc.render_tile_png(page, scale, dpr, tile_size, tile_x, tile_y) {
+                            return tauri::http::Response::builder()
+                                .status(200)
+                                .header("Content-Type", "image/png")
+                                .header("Cache-Control", "no-store")
+                                .header("Access-Control-Allow-Origin", "*")
+                                .body(png)
+                                .expect("构造响应失败");
+                        }
+                    }
+                }
+            }
 
             tauri::http::Response::builder()
                 .status(404)
                 .header("Content-Type", "text/plain; charset=utf-8")
-                .body(b"PDF Studio tile protocol - active in native engine phase".to_vec())
+                .body(b"PDF tile not found".to_vec())
                 .expect("构造响应失败")
         })
         .invoke_handler(tauri::generate_handler![
-            open_document, close_document, pick_pdf, pick_multiple_pdfs, pick_save_pdf, pick_folder,
+            open_document, close_document, pick_pdf, pick_multiple_pdfs, pick_save_pdf, pick_folder, pick_any_file,
             save_incremental, engine_version,
             native_extract_text, native_set_text, native_replace_text_rect, native_ocr_png,
             native_merge_pdfs, native_split_pdf, native_add_watermark,
             native_add_comment, native_add_signature, native_get_form_fields, native_set_form_field,
             native_insert_image, native_redact_rect, native_rotate_page, native_delete_page,
             native_insert_blank_page, native_reorder_pages, native_encrypt_pdf, native_save_png_bytes,
+            native_get_annotations, native_update_comment, native_remove_annot,
+            native_convert_pdf, native_office_to_pdf,
             read_pdf_bytes
         ])
         .run(tauri::generate_context!())

@@ -3,6 +3,16 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] - 2026-12-14
+
+全面解决技术债与手机端触控交互重构：
+
+- **画笔与便签完善**：C++ 侧新增 `pdf_get_annotations_json` / `pdf_update_comment_annot` / `pdf_remove_annot_at`，重载时真实解析 `/InkList` 笔迹路径而非外接矩形；点击页面便签图标弹出真实内容编辑/删除浮层。
+- **原生 `pdf://` 瓦片协议上线**：实现 C++ `pdf_render`（支持整页与指定瓦片矩阵裁剪）与 Tauri `pdf://localhost/tile/...`、`pdf://localhost/health` 协议，返回 PNG 二进制流。
+- **彻底移除 Python / LibreOffice 依赖**：新增纯 Rust OOXML 与 PDFium 格式互转引擎（`converter.rs`），支持离线 PDF ⇄ `.docx` / `.xlsx` / `.md` / `.txt` 与内置 ONNX PP-OCRv3。
+- **引擎命令解析重构**：`pdf_apply_command_json` 替换为 `nlohmann/json` v3.11.3，覆盖 `highlight`、`underline`、`ink`（含 `inkList`）、`square`、`text`（含 `contents`）全部 5 类批注。
+- **Android 手机端交互重排**：新增移动端顶部精简栏、底部 5 键主导航与滑出式子工具条、底部弹出侧栏/弹窗、统一 `PointerEvent` 触控绘图及双指捏合缩放。
+
 ## [0.2.0] - 2026-12-13
 
 商业级界面重构与核心原生能力补齐版本（纯原生零 sidecar 依赖，支持 Windows x64 与 Android arm64）。

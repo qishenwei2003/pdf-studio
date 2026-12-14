@@ -74,7 +74,7 @@ export function Sidebar({ onJump }: SidebarProps) {
     searching,
     runSearch,
   } = useDocumentStore();
-  const { editDocId, revision } = useAnnotationStore();
+  const { editDocId, filePath, revision } = useAnnotationStore();
 
   const active = sessions.find((s) => s.docId === activeId) ?? null;
   const [thumbs, setThumbs] = useState<Map<number, string>>(new Map());
@@ -124,7 +124,7 @@ export function Sidebar({ onJump }: SidebarProps) {
   }, [active?.docId]);
 
   useEffect(() => {
-    if (sidebar !== 'annotations' || !active || !editDocId) {
+    if (sidebar !== 'annotations' || !active || (!editDocId && !filePath)) {
       if (sidebar === 'annotations') setAnnotsByPage([]);
       return;
     }
@@ -133,7 +133,7 @@ export function Sidebar({ onJump }: SidebarProps) {
       const grouped: { page: number; items: Annotation[] }[] = [];
       for (let p = 1; p <= Math.min(active.numPages, 100); p++) {
         try {
-          const res = await pdfEditor.getAnnotations(editDocId, p);
+          const res = await pdfEditor.getAnnotations(editDocId ?? 'native', p, filePath);
           if (res.annotations.length > 0) {
             grouped.push({ page: p, items: res.annotations });
           }
@@ -146,7 +146,7 @@ export function Sidebar({ onJump }: SidebarProps) {
     return () => {
       alive = false;
     };
-  }, [sidebar, active?.docId, active?.numPages, editDocId, revision]);
+  }, [sidebar, active?.docId, active?.numPages, editDocId, filePath, revision]);
 
   if (!sidebar || !active) return null;
 

@@ -12,6 +12,7 @@ import {
   saveIncrementalViaTauri,
 } from './bridge/tauri';
 import { RibbonToolbar } from './components/RibbonToolbar';
+import { MobileNav } from './components/MobileNav';
 import { TabBar } from './components/TabBar';
 import { Sidebar } from './components/Sidebar';
 import { StatusBar } from './components/StatusBar';
@@ -21,6 +22,7 @@ import { SignatureModal } from './components/SignatureModal';
 import { PageOrganizerModal } from './components/PageOrganizerModal';
 import { EncryptModal } from './components/EncryptModal';
 import { SplitModal } from './components/SplitModal';
+import { ConvertModal } from './components/ConvertModal';
 import { IconFolderOpen, IconLayers } from './components/Icons';
 import { VirtualViewer } from './viewer/VirtualViewer';
 
@@ -100,6 +102,7 @@ export function App() {
   const [organizerOpen, setOrganizerOpen] = useState(false);
   const [encryptOpen, setEncryptOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [convertOpen, setConvertOpen] = useState(false);
   const [formPanelOpen, setFormPanelOpen] = useState(false);
 
   const pushToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
@@ -519,6 +522,35 @@ export function App() {
           onOpenSignature={() => setSignatureOpen(true)}
           onOpenWatermark={() => setWatermarkOpen(true)}
           onOpenEncrypt={() => setEncryptOpen(true)}
+          onOpenConvert={() => setConvertOpen(true)}
+          onExportPng={() => void handleExportPng()}
+          onRunPageOcr={() => void handleRunPageOcr()}
+        />
+        <MobileNav
+          hasDoc={!!active}
+          docName={active?.name ?? 'PDF Studio'}
+          currentPage={active?.currentPage ?? 0}
+          numPages={active?.numPages ?? 0}
+          zoom={effectiveScale}
+          canUndo={!!stack?.state.canUndo}
+          onOpen={() => void handleOpen()}
+          onSave={() => void handleSave()}
+          onUndo={() => void handleUndo()}
+          onSearch={() => setSidebar('search')}
+          onJump={handleJump}
+          onZoomChange={(z) => active && setZoom(active.docId, z)}
+          onToggleSidebarTab={(tab) => setSidebar(sidebar === tab ? null : tab)}
+          onToggleFormPanel={() => setFormPanelOpen((v) => !v)}
+          onRotatePage={(deg) => void handleRotatePage(deg)}
+          onInsertBlankPage={() => void handleInsertBlankPage()}
+          onDeletePage={() => void handleDeletePage()}
+          onOpenPageOrganizer={() => setOrganizerOpen(true)}
+          onMergePdfs={() => void handleMergePdfs()}
+          onOpenSplit={() => setSplitOpen(true)}
+          onOpenSignature={() => setSignatureOpen(true)}
+          onOpenWatermark={() => setWatermarkOpen(true)}
+          onOpenEncrypt={() => setEncryptOpen(true)}
+          onOpenConvert={() => setConvertOpen(true)}
           onExportPng={() => void handleExportPng()}
           onRunPageOcr={() => void handleRunPageOcr()}
         />
@@ -538,6 +570,7 @@ export function App() {
               scrollTop={active.scrollTop}
               onScroll={(top) => setScrollTop(active.docId, top)}
               onCurrentPage={(p) => setCurrentPage(active.docId, p)}
+              onScaleChange={(z) => setZoom(active.docId, z)}
               jumpToPage={jumpTo}
               annotationTool={tool}
               annotationColor={color}
@@ -662,6 +695,13 @@ export function App() {
         numPages={active?.numPages ?? 0}
         currentPage={active?.currentPage ?? 1}
         onClose={() => setSplitOpen(false)}
+        onToast={pushToast}
+      />
+
+      <ConvertModal
+        open={convertOpen}
+        filePath={filePath}
+        onClose={() => setConvertOpen(false)}
         onToast={pushToast}
       />
 

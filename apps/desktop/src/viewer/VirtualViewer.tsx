@@ -12,6 +12,7 @@ interface VirtualViewerProps {
   scrollTop: number;
   onScroll: (top: number) => void;
   onCurrentPage: (page: number) => void;
+  onScaleChange?: (newScale: number) => void;
   jumpToPage?: number | null;
   annotationTool?: AnnotationTool;
   annotationColor?: string;
@@ -27,7 +28,7 @@ const OVERSCAN = 2;
  * 只为可见页 ± OVERSCAN 挂载 PageView，避免 500 页文档创建 500 个 canvas。
  */
 export function VirtualViewer({
-  docId, numPages, scale, scrollTop, onScroll, onCurrentPage, jumpToPage,
+  docId, numPages, scale, scrollTop, onScroll, onCurrentPage, onScaleChange, jumpToPage,
   annotationTool, annotationColor, annotationRevision, onAnnotated,
 }: VirtualViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -35,6 +36,7 @@ export function VirtualViewer({
   const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
   const [sizes, setSizes] = useState<Map<number, PageSize>>(new Map());
   const scrollRaf = useRef(0);
+  const pinchRef = useRef<{ dist: number; startScale: number } | null>(null);
   const panRef = useRef<{ active: boolean; startX: number; startY: number; scrollLeft: number; scrollTop: number }>({
     active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0,
   });
@@ -162,6 +164,27 @@ export function VirtualViewer({
       onMouseLeave={() => {
         panRef.current.active = false;
         setPanning(false);
+      }}
+      onTouchStart={(e) => {
+        if (e.touches.length === 2) {
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          pinchRef.current = { dist: Math.hypot(dx, dy), startScale: scale };
+        }
+      }}
+      onTouchMove={(e) => {
+        if (e.touches.length === 2 && pinchRef.current && onScaleChange) {
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          const dist = Math.hypot(dx, dy);
+          if (pinchRef.current.dist > 10) {
+            const next = Math.max(0.25, Math.min(4, pinchRef.current.startScale * (dist / pinchRef.current.dist)));
+            onScaleChange(next);
+          }
+        }
+      }}
+      onTouchEnd={(e) => {
+        if (e.touches.length < 2) pinchRef.current = null;
       }}
     >
       <div className="viewer-spacer" style={{ height: totalHeight, position: 'relative' }}>

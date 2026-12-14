@@ -8,6 +8,9 @@
  * 增量保存用 PDFium 而非 QPDFWriter：QPDF 12.x 的 C++ API 与 CLI 均无增量更新能力，
  * 而 PDFium 的 FPDF_SaveAsCopy(FPDF_INCREMENTAL) 原生支持且保留签名。
  */
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "pdf_engine.h"
 #ifndef _WIN32
 #include <cstring>
@@ -20,15 +23,18 @@
 #include "fpdf_text.h"
 #include "fpdf_ppo.h"
 #include "fpdf_annot.h"
+#include "nlohmann/json.hpp"
 #ifdef _WIN32
 #include <qpdf/QPDF.hh>
 #include <qpdf/QPDFWriter.hh>
 #endif
-#include "fpdf_annot.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <cmath>
+#include <cctype>
+#include <algorithm>
 #include <unordered_map>
 #include <mutex>
 #include <atomic>
@@ -228,9 +234,80 @@ void pdf_free_search_hits(pdf_search_hit_t* hits, size_t count) {
 
 pdf_status_t pdf_render(pdf_document_t* doc, const pdf_render_request_t* request,
                         pdf_bitmap_t* out, pdf_error_t* error) {
-    (void)doc; (void)request; (void)out;
-    set_error(error, PDF_ERR_UNSUPPORTED, "Phase 3 接入 PDFium 渲染");
-    return PDF_ERR_UNSUPPORTED;
+    auto* impl = lookup(doc);
+    if (!impl || !request || !out) {
+        set_error(error, PDF_ERR_INVALID_PARAM, "invalid render param");
+        return PDF_ERR_INVALID_PARAM;
+    }
+    if (impl->cancelled.load()) {
+        set_error(error, PDF_ERR_CANCELLED, "render cancelled");
+        return PDF_ERR_CANCELLED;
+    }
+    std::lock_guard<std::mutex> lk(impl->mut);
+    if (!load_pdfium(impl)) {
+        set_error(error, PDF_ERR_PARSE, "failed to load pdfium document");
+        return PDF_ERR_PARSE;
+    }
+    int page_idx = request->page - 1;
+    if (page_idx < 0 || page_idx >= impl->page_count) {
+        set_error(error, PDF_ERR_INVALID_PARAM, "page out of range");
+        return PDF_ERR_INVALID_PARAM;
+    }
+    FPDF_PAGE page = FPDF_LoadPage(impl->pdfium_doc, page_idx);
+    if (!page) {
+        set_error(error, PDF_ERR_PARSE, "failed to load page");
+        return PDF_ERR_PARSE;
+    }
+    double page_w = FPDF_GetPageWidthF(page);
+    double page_h = FPDF_GetPageHeightF(page);
+    double zoom = (request->scale > 0.05 ? request->scale : 1.0) * (request->dpr > 0.25 ? request->dpr : 1.0);
+    int full_w = std::max(1, static_cast<int>(std::lround(page_w * zoom)));
+    int full_h = std::max(1, static_cast<int>(std::lround(page_h * zoom)));
+
+    int ox = 0, oy = 0, tw = full_w, th = full_h;
+    if (request->tile_size > 0) {
+        int tile_px = std::max(1, static_cast<int>(std::lround(request->tile_size * (request->dpr > 0.25 ? request->dpr : 1.0))));
+        ox = request->tile_x * tile_px;
+        oy = request->tile_y * tile_px;
+        if (ox >= full_w || oy >= full_h || ox < 0 || oy < 0) {
+            FPDF_ClosePage(page);
+            set_error(error, PDF_ERR_INVALID_PARAM, "tile out of page bounds");
+            return PDF_ERR_INVALID_PARAM;
+        }
+        tw = std::min(tile_px, full_w - ox);
+        th = std::min(tile_px, full_h - oy);
+    }
+
+    FPDF_BITMAP bmp = FPDFBitmap_Create(tw, th, 0);
+    if (!bmp) {
+        FPDF_ClosePage(page);
+        set_error(error, PDF_ERR_OUT_OF_MEMORY, "bitmap alloc failed");
+        return PDF_ERR_OUT_OF_MEMORY;
+    }
+    FPDFBitmap_FillRect(bmp, 0, 0, tw, th, 0xFFFFFFFF);
+    FPDF_RenderPageBitmap(bmp, page, -ox, -oy, full_w, full_h, 0, FPDF_ANNOT);
+
+    int bmp_stride = FPDFBitmap_GetStride(bmp);
+    const uint8_t* src = static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(bmp));
+    size_t row_bytes = static_cast<size_t>(tw) * 4;
+    uint8_t* dst = static_cast<uint8_t*>(std::malloc(row_bytes * static_cast<size_t>(th)));
+    if (!dst) {
+        FPDFBitmap_Destroy(bmp);
+        FPDF_ClosePage(page);
+        set_error(error, PDF_ERR_OUT_OF_MEMORY, "output buffer alloc failed");
+        return PDF_ERR_OUT_OF_MEMORY;
+    }
+    for (int r = 0; r < th; ++r) {
+        std::memcpy(dst + static_cast<size_t>(r) * row_bytes, src + static_cast<size_t>(r) * bmp_stride, row_bytes);
+    }
+    out->data = dst;
+    out->width = static_cast<size_t>(tw);
+    out->height = static_cast<size_t>(th);
+    out->stride = row_bytes;
+
+    FPDFBitmap_Destroy(bmp);
+    FPDF_ClosePage(page);
+    return PDF_OK;
 }
 
 void pdf_free_bitmap(pdf_bitmap_t* bitmap) {
@@ -248,89 +325,155 @@ pdf_status_t pdf_render_set_cancelled(pdf_document_t* doc, int cancelled) {
 /* 增量保存 —— PDFium FPDF_SaveAsCopy(FPDF_INCREMENTAL)                */
 /* ------------------------------------------------------------------ */
 
+extern "C++" {
+static std::vector<unsigned short> utf8_to_utf16_cmd(const char* s) {
+    std::vector<unsigned short> out;
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+    while (*p) {
+        uint32_t cp = 0;
+        if (*p < 0x80) { cp = *p++; }
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((*p & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { cp = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
+        else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { cp = ((*p & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); p += 4; }
+        else { p++; continue; }
+        if (cp < 0x10000) out.push_back(static_cast<unsigned short>(cp));
+        else {
+            cp -= 0x10000;
+            out.push_back(static_cast<unsigned short>(0xD800 | (cp >> 10)));
+            out.push_back(static_cast<unsigned short>(0xDC00 | (cp & 0x3FF)));
+        }
+    }
+    out.push_back(0);
+    return out;
+}
+
+static std::string raw_utf16_to_utf8(const std::vector<unsigned short>& u16) {
+    std::string out;
+    for (unsigned short ch : u16) {
+        if (ch == 0) break;
+        if (ch < 0x80) {
+            out.push_back(static_cast<char>(ch));
+        } else if (ch < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        }
+    }
+    return out;
+}
+} // extern "C++"
+
 /**
- * JSON 命令格式（目前支持高亮批注）：
+ * JSON 命令格式（使用 nlohmann::json 解析，覆盖全部 5 类批注）：
  *   {"commands":[
- *     {"op":"highlight","page":1,"rect":[x1,y1,x2,y2],"color":[r,g,b],"contents":"..."}
+ *     {"op":"highlight|underline|ink|square|text","page":1,"rect":[x1,y1,x2,y2],
+ *      "color":[r,g,b],"contents":"...","inkList":[[[x,y],...]]}
  *   ]}
- * 坐标使用 PDF User Space（左下原点，pt）。
- *
- * 增量保存要求：文档必须从原始文件加载（保留原字节），PDFium 追加变更对象。
  */
-pdf_status_t pdf_apply_command_json(pdf_document_t* doc, const char* json, pdf_error_t* error) {
+pdf_status_t pdf_apply_command_json(pdf_document_t* doc, const char* json_str, pdf_error_t* error) {
     auto* impl = lookup(doc);
-    if (!impl || !json) { set_error(error, PDF_ERR_INVALID_PARAM, "invalid param"); return PDF_ERR_INVALID_PARAM; }
+    if (!impl || !json_str) { set_error(error, PDF_ERR_INVALID_PARAM, "invalid param"); return PDF_ERR_INVALID_PARAM; }
     if (!load_pdfium(impl)) { set_error(error, PDF_ERR_PARSE, "load failed"); return PDF_ERR_PARSE; }
 
-    // 极简 JSON 解析：只取 commands 数组中每个对象的已知字段。
-    // 生产环境应换成 nlohmann/json；此处避免引入依赖，用逐字段 strstr 提取。
-    const char* p = json;
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(json_str);
+    } catch (const std::exception& ex) {
+        set_error(error, PDF_ERR_PARSE, ex.what());
+        return PDF_ERR_PARSE;
+    }
+    if (!root.contains("commands") || !root["commands"].is_array()) {
+        set_error(error, PDF_ERR_INVALID_PARAM, "missing commands array");
+        return PDF_ERR_INVALID_PARAM;
+    }
+
+    auto to_u8 = [](double v) -> unsigned int {
+        if (v <= 1.0 && v >= 0.0) return static_cast<unsigned int>(std::lround(v * 255.0));
+        return static_cast<unsigned int>(std::max(0.0, std::min(255.0, v)));
+    };
+
     int applied = 0;
-    while ((p = std::strstr(p, "\"op\"")) != nullptr) {
-        const char* op_start = std::strchr(p, ':');
-        if (!op_start) break;
-        op_start++;
-        while (*op_start == ' ') op_start++;
-        std::string op;
-        if (*op_start == '"') {
-            const char* e = op_start + 1;
-            while (*e && *e != '"') e++;
-            op = std::string(op_start + 1, e - op_start - 1);
-            p = e;
-        } else {
-            break;
+    for (const auto& cmd : root["commands"]) {
+        if (!cmd.is_object()) continue;
+        std::string op = cmd.value("op", "");
+        if (op.empty() && cmd.contains("subtype")) {
+            std::string sub = cmd.value("subtype", "");
+            for (auto& ch : sub) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            op = sub;
+        }
+        int page_num = cmd.value("page", 1);
+        if (page_num < 1 || page_num > impl->page_count) continue;
+
+        float rect[4] = {0, 0, 0, 0};
+        if (cmd.contains("rect") && cmd["rect"].is_array() && cmd["rect"].size() >= 4) {
+            for (int i = 0; i < 4; ++i) rect[i] = cmd["rect"][i].get<float>();
+        }
+        unsigned int R = 255, G = 214, B = 51, A = 255;
+        if (cmd.contains("color") && cmd["color"].is_array() && cmd["color"].size() >= 3) {
+            R = to_u8(cmd["color"][0].get<double>());
+            G = to_u8(cmd["color"][1].get<double>());
+            B = to_u8(cmd["color"][2].get<double>());
         }
 
-        if (op == "highlight") {
-            // 提取 page
-            int page = 1;
-            const char* pp = std::strstr(p, "\"page\"");
-            if (pp) { const char* c = std::strchr(pp, ':'); if (c) page = std::atoi(c + 1); }
-            // 提取 rect 四个数
-            float rect[4] = {0, 0, 0, 0};
-            const char* rp = std::strstr(p, "\"rect\"");
-            if (rp) {
-                const char* lb = std::strchr(rp, '[');
-                if (lb) {
-                    for (int i = 0; i < 4 && lb; ++i) {
-                        lb = std::strchr(lb + 1, i == 0 ? '[' : ',');
-                        if (lb) rect[i] = static_cast<float>(std::atof(lb + 1));
-                    }
-                }
-            }
-            FPDF_PAGE page_handle = FPDF_LoadPage(impl->pdfium_doc, page - 1);
-            if (page_handle) {
-                FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(page_handle, FPDF_ANNOT_HIGHLIGHT);
-                if (annot) {
-                    FS_RECTF fr{rect[0], rect[1], rect[2], rect[3]};
-                    FPDFAnnot_SetRect(annot, &fr);
-                    // 高亮必须有 QuadPoints 才会被 PDF 阅读器识别
-                    FS_QUADPOINTSF quad{};
-                    quad.x1 = rect[0]; quad.y1 = rect[3];  // 左上
-                    quad.x2 = rect[2]; quad.y2 = rect[3];  // 右上
-                    quad.x3 = rect[0]; quad.y3 = rect[1];  // 左下
-                    quad.x4 = rect[2]; quad.y4 = rect[1];  // 右下
-                    FPDFAnnot_AppendAttachmentPoints(annot, &quad);
-                    // 颜色：R/G/B/A 分别 0-255
-                    unsigned int R = 255, G = 214, B = 51, A = 255;
-                    const char* cp = std::strstr(p, "\"color\"");
-                    if (cp) {
-                        const char* cb = std::strchr(cp, '[');
-                        if (cb) {
-                            R = static_cast<unsigned>(std::atoi(cb + 1));
-                            const char* c2 = std::strchr(cb + 1, ',');
-                            G = c2 ? static_cast<unsigned>(std::atoi(c2 + 1)) : 214;
-                            const char* c3 = c2 ? std::strchr(c2 + 1, ',') : nullptr;
-                            B = c3 ? static_cast<unsigned>(std::atoi(c3 + 1)) : 51;
+        FPDF_ANNOTATION_SUBTYPE subtype = FPDF_ANNOT_UNKNOWN;
+        if (op == "highlight") { subtype = FPDF_ANNOT_HIGHLIGHT; A = 128; }
+        else if (op == "underline") { subtype = FPDF_ANNOT_UNDERLINE; A = 255; }
+        else if (op == "ink") { subtype = FPDF_ANNOT_INK; A = 255; }
+        else if (op == "square") { subtype = FPDF_ANNOT_SQUARE; A = 255; }
+        else if (op == "text") { subtype = FPDF_ANNOT_TEXT; A = 235; }
+        if (subtype == FPDF_ANNOT_UNKNOWN) continue;
+
+        FPDF_PAGE page_handle = FPDF_LoadPage(impl->pdfium_doc, page_num - 1);
+        if (!page_handle) continue;
+
+        FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(page_handle, subtype);
+        if (annot) {
+            FS_RECTF fr{rect[0], rect[1], rect[2], rect[3]};
+            FPDFAnnot_SetRect(annot, &fr);
+            FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, R, G, B, A);
+
+            if (subtype == FPDF_ANNOT_HIGHLIGHT || subtype == FPDF_ANNOT_UNDERLINE) {
+                FS_QUADPOINTSF quad{};
+                quad.x1 = rect[0]; quad.y1 = rect[3];
+                quad.x2 = rect[2]; quad.y2 = rect[3];
+                quad.x3 = rect[0]; quad.y3 = rect[1];
+                quad.x4 = rect[2]; quad.y4 = rect[1];
+                FPDFAnnot_AppendAttachmentPoints(annot, &quad);
+            } else if (subtype == FPDF_ANNOT_INK && cmd.contains("inkList") && cmd["inkList"].is_array()) {
+                for (const auto& stroke : cmd["inkList"]) {
+                    if (!stroke.is_array() || stroke.empty()) continue;
+                    std::vector<FS_POINTF> pts;
+                    pts.reserve(stroke.size());
+                    for (const auto& pt : stroke) {
+                        if (pt.is_array() && pt.size() >= 2) {
+                            pts.push_back(FS_POINTF{pt[0].get<float>(), pt[1].get<float>()});
                         }
                     }
-                    FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, R, G, B, A);
-                    applied++;
+                    if (!pts.empty()) {
+                        FPDFAnnot_AddInkStroke(annot, pts.data(), pts.size());
+                    }
                 }
-                FPDF_ClosePage(page_handle);
+                float width = cmd.value("width", 2.0f);
+                FPDFAnnot_SetBorder(annot, 0.0f, 0.0f, width);
+            } else if (subtype == FPDF_ANNOT_SQUARE) {
+                FPDFAnnot_SetBorder(annot, 0.0f, 0.0f, cmd.value("width", 1.5f));
             }
+
+            if (cmd.contains("contents") && cmd["contents"].is_string()) {
+                std::string contents = cmd["contents"].get<std::string>();
+                if (!contents.empty()) {
+                    std::vector<unsigned short> v = utf8_to_utf16_cmd(contents.c_str());
+                    FPDFAnnot_SetStringValue(annot, "Contents", v.data());
+                }
+            }
+            FPDFPage_CloseAnnot(annot);
+            applied++;
         }
-        p += 5;
+        FPDFPage_GenerateContent(page_handle);
+        FPDF_ClosePage(page_handle);
     }
 
     return applied > 0 ? PDF_OK : PDF_ERR_UNSUPPORTED;
@@ -1110,6 +1253,104 @@ int pdf_reorder_pages_native(const char* input_path, const char* order_csv, cons
     bool saved = save_fpdf_to_path(out, output_path, FPDF_NO_INCREMENTAL);
     FPDF_CloseDocument(out);
     return saved ? 0 : -5;
+}
+
+char* pdf_get_annotations_json(pdf_document_t* doc, int page_index) {
+    auto* impl = lookup(doc);
+    if (!impl || !impl->pdfium_doc) return _strdup("[]");
+    FPDF_PAGE page = FPDF_LoadPage(impl->pdfium_doc, page_index);
+    if (!page) return _strdup("[]");
+
+    nlohmann::json arr = nlohmann::json::array();
+    int count = FPDFPage_GetAnnotCount(page);
+    for (int i = 0; i < count; ++i) {
+        FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page, i);
+        if (!annot) continue;
+        FPDF_ANNOTATION_SUBTYPE sub = FPDFAnnot_GetSubtype(annot);
+        std::string subtype_name;
+        if (sub == FPDF_ANNOT_HIGHLIGHT) subtype_name = "Highlight";
+        else if (sub == FPDF_ANNOT_UNDERLINE) subtype_name = "Underline";
+        else if (sub == FPDF_ANNOT_INK) subtype_name = "Ink";
+        else if (sub == FPDF_ANNOT_SQUARE) subtype_name = "Square";
+        else if (sub == FPDF_ANNOT_TEXT) subtype_name = "Text";
+        else {
+            FPDFPage_CloseAnnot(annot);
+            continue;
+        }
+
+        FS_RECTF rect{0, 0, 0, 0};
+        FPDFAnnot_GetRect(annot, &rect);
+        unsigned int R = 255, G = 214, B = 51, A = 255;
+        FPDFAnnot_GetColor(annot, FPDFANNOT_COLORTYPE_Color, &R, &G, &B, &A);
+
+        std::string contents_utf8;
+        unsigned long clen = FPDFAnnot_GetStringValue(annot, "Contents", nullptr, 0);
+        if (clen > 2) {
+            std::vector<unsigned short> wbuf(clen / 2 + 1, 0);
+            FPDFAnnot_GetStringValue(annot, "Contents", wbuf.data(), clen);
+            contents_utf8 = raw_utf16_to_utf8(wbuf);
+        }
+
+        nlohmann::json item = {
+            {"id", "pdf-" + std::to_string(page_index + 1) + "-" + std::to_string(i)},
+            {"annotIndex", i},
+            {"subtype", subtype_name},
+            {"rect", {rect.left, rect.bottom, rect.right, rect.top}},
+            {"color", {R / 255.0, G / 255.0, B / 255.0}},
+            {"contents", contents_utf8},
+        };
+
+        if (sub == FPDF_ANNOT_INK) {
+            nlohmann::json ink_list = nlohmann::json::array();
+            unsigned long path_cnt = FPDFAnnot_GetInkListCount(annot);
+            for (unsigned long p = 0; p < path_cnt; ++p) {
+                unsigned long pt_cnt = FPDFAnnot_GetInkListPath(annot, p, nullptr, 0);
+                if (pt_cnt == 0) continue;
+                std::vector<FS_POINTF> pts(pt_cnt);
+                FPDFAnnot_GetInkListPath(annot, p, pts.data(), pt_cnt);
+                nlohmann::json stroke = nlohmann::json::array();
+                for (unsigned long k = 0; k < pt_cnt; ++k) {
+                    stroke.push_back({pts[k].x, pts[k].y});
+                }
+                ink_list.push_back(stroke);
+            }
+            item["inkList"] = ink_list;
+        }
+
+        arr.push_back(item);
+        FPDFPage_CloseAnnot(annot);
+    }
+    FPDF_ClosePage(page);
+    return _strdup(arr.dump().c_str());
+}
+
+int pdf_update_comment_annot(pdf_document_t* doc, int page_index, int annot_index, const char* utf8_text) {
+    auto* impl = lookup(doc);
+    if (!impl || !impl->pdfium_doc || !utf8_text) return -1;
+    FPDF_PAGE page = FPDF_LoadPage(impl->pdfium_doc, page_index);
+    if (!page) return -2;
+    FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page, annot_index);
+    if (!annot) {
+        FPDF_ClosePage(page);
+        return -3;
+    }
+    std::vector<unsigned short> v = utf8_to_utf16(utf8_text);
+    FPDFAnnot_SetStringValue(annot, "Contents", v.data());
+    FPDFPage_CloseAnnot(annot);
+    FPDFPage_GenerateContent(page);
+    FPDF_ClosePage(page);
+    return 0;
+}
+
+int pdf_remove_annot_at(pdf_document_t* doc, int page_index, int annot_index) {
+    auto* impl = lookup(doc);
+    if (!impl || !impl->pdfium_doc) return -1;
+    FPDF_PAGE page = FPDF_LoadPage(impl->pdfium_doc, page_index);
+    if (!page) return -2;
+    FPDF_BOOL ok = FPDFPage_RemoveAnnot(page, annot_index);
+    FPDFPage_GenerateContent(page);
+    FPDF_ClosePage(page);
+    return ok ? 0 : -3;
 }
 
 int pdf_encrypt_save(const char* input_path, const char* output_path, const char* user_pw, const char* owner_pw) {

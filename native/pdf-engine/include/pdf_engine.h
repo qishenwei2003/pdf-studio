@@ -271,6 +271,15 @@ int pdf_reorder_pages_native(const char* input_path, const char* order_csv, cons
 /** AES-256 加密保存 PDF（桌面端使用 QPDF R=6） */
 int pdf_encrypt_save(const char* input_path, const char* output_path, const char* user_pw, const char* owner_pw);
 
+/** 提取指定页的全部批注（含 InkList 笔迹点与 Text 便签内容），返回 JSON 数组字符串，用 pdf_free_string 释放 */
+char* pdf_get_annotations_json(pdf_document_t* doc, int page_index);
+
+/** 更新指定页第 annot_index 个批注的 Contents 文本 */
+int pdf_update_comment_annot(pdf_document_t* doc, int page_index, int annot_index, const char* utf8_text);
+
+/** 移除指定页第 annot_index 个批注 */
+int pdf_remove_annot_at(pdf_document_t* doc, int page_index, int annot_index);
+
 #ifdef __cplusplus
 }
 #endif

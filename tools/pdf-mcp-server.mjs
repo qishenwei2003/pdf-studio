@@ -249,7 +249,7 @@ rl.on('line', (line) => {
       result = {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'pdf-studio-mcp', version: '0.2.0' },
+        serverInfo: { name: 'pdf-studio-mcp', version: '0.3.0' },
       };
     } else if (method === 'tools/list') {
       result = { tools: TOOLS };

@@ -62,6 +62,71 @@ impl NativeDocument {
             engine: engine_version(),
         })
     }
+    /// 从内存字节流打开文档（用于 pdf:// 原生瓦片渲染）
+    pub fn open_memory(bytes: &[u8]) -> Result<Self, String> {
+        init();
+        let mut error = empty_error();
+        let raw = unsafe {
+            pdf_core_sys::pdf_document_open(bytes.as_ptr(), bytes.len(), ptr::null(), &mut error)
+        };
+        if raw.is_null() {
+            let msg = take_error_message(&error);
+            return Err(format!("打开内存文档失败: {msg}"));
+        }
+        Ok(Self { raw })
+    }
+
+    /// 渲染整页或瓦片并编码为 PNG 字节流
+    pub fn render_tile_png(
+        &self,
+        page: i32,
+        scale: f64,
+        dpr: f64,
+        tile_size: i32,
+        tile_x: i32,
+        tile_y: i32,
+    ) -> Result<Vec<u8>, String> {
+        use image::ImageEncoder;
+        let req = pdf_core_sys::pdf_render_request_t {
+            page,
+            scale,
+            dpr,
+            tile_size,
+            tile_x,
+            tile_y,
+        };
+        let mut bmp = pdf_core_sys::pdf_bitmap_t {
+            data: ptr::null_mut(),
+            width: 0,
+            height: 0,
+            stride: 0,
+        };
+        let mut error = empty_error();
+        let st = unsafe { pdf_core_sys::pdf_render(self.raw, &req, &mut bmp, &mut error) };
+        if st != pdf_core_sys::pdf_status_t_PDF_OK || bmp.data.is_null() {
+            let msg = take_error_message(&error);
+            return Err(format!("渲染失败 (code={st}): {msg}"));
+        }
+        let w = bmp.width as u32;
+        let h = bmp.height as u32;
+        let total = (w as usize) * (h as usize) * 4;
+        let bgra = unsafe { std::slice::from_raw_parts(bmp.data, total) };
+        let mut rgba = vec![0u8; total];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        unsafe { pdf_core_sys::pdf_free_bitmap(&mut bmp) };
+
+        let mut png_bytes = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        enc.write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("PNG 编码失败: {e}"))?;
+        Ok(png_bytes)
+    }
+
     pub fn as_ptr(&self) -> *mut pdf_core_sys::pdf_document_t {
         self.raw
     }

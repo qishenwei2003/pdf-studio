@@ -5,6 +5,7 @@ import {
   IconClipboardList,
   IconDownload,
   IconFilePlus,
+  IconFileText,
   IconFolderOpen,
   IconHand,
   IconHighlighter,
@@ -63,6 +64,7 @@ interface RibbonToolbarProps {
   onOpenSignature: () => void;
   onOpenWatermark: () => void;
   onOpenEncrypt: () => void;
+  onOpenConvert: () => void;
   onExportPng: () => void;
   onRunPageOcr: () => void;
 }
@@ -104,6 +106,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onOpenSignature,
   onOpenWatermark,
   onOpenEncrypt,
+  onOpenConvert,
   onExportPng,
   onRunPageOcr,
 }) => {
@@ -547,6 +550,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               <button className="tool-pill" disabled={!hasDoc} onClick={onRunPageOcr}>
                 <IconScanText size={15} />
                 <span>AI OCR 识别本页</span>
+              </button>
+              <button className="tool-pill" onClick={onOpenConvert}>
+                <IconFileText size={15} />
+                <span>格式互转</span>
               </button>
             </div>
           </>
